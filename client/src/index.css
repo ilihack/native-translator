@@ -1,6 +1,26 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss" source("../");
+@config "../../tailwind.config.ts";
+
+/* Preserve the v3 utility sizes while adopting the v4 compiler. */
+@theme {
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --blur-sm: 4px;
+  --default-ring-width: 3px;
+  --default-ring-color: var(--color-blue-500);
+}
+
+@utility rounded {
+  border-radius: 0.25rem;
+}
+
+@utility outline-none {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+
+@utility flex-shrink-0 {
+  flex-shrink: 0;
+}
 
 /* DARK MODE ONLY - iTranslator Theme */
 :root {
@@ -102,6 +122,14 @@
 
   body {
     @apply font-sans antialiased bg-background text-foreground;
+  }
+
+  button:not(:disabled), [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  input::placeholder, textarea::placeholder {
+    color: var(--color-gray-400);
   }
 }
 

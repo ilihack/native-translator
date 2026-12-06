@@ -15,6 +15,7 @@ import {
   createBlob,
   createBlobFromInt16,
   calculatePeakFromInt16,
+  calculateRmsFromPcmBytes,
 } from '../audio';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -200,5 +201,29 @@ describe('calculatePeakFromInt16', () => {
     const { peak } = calculatePeakFromInt16(data, 1);
     expect(peak).toBeCloseTo(100 / 32767, 3);
     expect(peak).toBeLessThan(0.1);
+  });
+});
+
+// ─── calculateRmsFromPcmBytes ────────────────────────────────────────────────
+
+describe('calculateRmsFromPcmBytes', () => {
+  it('returns 0 for empty or zero-filled PCM buffers', () => {
+    expect(calculateRmsFromPcmBytes(new Uint8Array(0))).toBe(0);
+    expect(calculateRmsFromPcmBytes(new Uint8Array(16))).toBe(0);
+  });
+
+  it('computes exact Int16 RMS for constant-amplitude PCM bytes', () => {
+    const pcm = new Int16Array([500, -500, 500, -500]);
+    const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    expect(calculateRmsFromPcmBytes(bytes)).toBeCloseTo(500, 3);
+  });
+
+  it('distinguishes idle comfort noise (~5 RMS) from speech (~4000+ RMS)', () => {
+    const noise = new Int16Array([3, -5, 6, -4, 5, -6]);
+    const speech = new Int16Array([4000, -6000, 5500, -4500]);
+    const noiseRms = calculateRmsFromPcmBytes(new Uint8Array(noise.buffer));
+    const speechRms = calculateRmsFromPcmBytes(new Uint8Array(speech.buffer));
+    expect(noiseRms).toBeLessThan(20);
+    expect(speechRms).toBeGreaterThan(4000);
   });
 });

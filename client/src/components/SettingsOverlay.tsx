@@ -1,18 +1,22 @@
 /**
- * Full-screen settings overlay providing controls for API key entry, voice selection,
- * language pair configuration, audio device settings, and session preferences.
- * Persists all settings to localStorage and validates Gemini API key connectivity.
+ * Full-screen settings overlay providing controls for Gemini 4 Live Translate:
+ * API key entry, language pair & translation mode (Two-Way / One-Way), Instant Voice
+ * Replication or preset voices, optional glossary/context, and client audio controls.
  * @inputs SettingsOverlayProps with current config, visibility state, and change callbacks
  * @exports Default SettingsOverlay component
  */
 
 import { useEffect, useState, useRef } from 'react';
-import { AudioConfig, FunnyMode, STORAGE_KEY } from '../hooks/useLiveSession';
-import { MALE_VOICES, FEMALE_VOICES, SUPPORTED_LANGUAGES } from '../constants';
+import { AudioConfig, STORAGE_KEY } from '../hooks/useLiveSession';
+import { MALE_VOICES, FEMALE_VOICES, SUPPORTED_LANGUAGES, GEMINI_DEFAULTS, AUDIO_CONFIG, VOICE_REPLICATE_ID } from '../constants';
 import { logger } from '../utils/logger';
 import { useToast } from '@/hooks/use-toast';
-import { HelpCircle, X, ShieldCheck } from 'lucide-react';
+import { HelpCircle, X, ShieldCheck, Sparkles, ArrowLeftRight, ArrowRight } from 'lucide-react';
 import { ImpressumPage, DatenschutzPage } from './LegalPages';
+
+/** Accepts both classic Google AI Studio keys (AIza..., 39 chars) and newer AQ.... keys. */
+const isValidGeminiApiKeyFormat = (key: string): boolean =>
+  /^AIza[0-9A-Za-z_-]{35}$/.test(key) || /^AQ\.[0-9A-Za-z_-]{40,}$/.test(key);
 
 interface SettingsOverlayProps {
   isVisible: boolean;
@@ -31,7 +35,6 @@ interface SettingsOverlayProps {
   setTargetLangCode: React.Dispatch<React.SetStateAction<string>>;
   customPrompt: string;
   setCustomPrompt: React.Dispatch<React.SetStateAction<string>>;
-  defaultPrompt: string;
   inputClipping?: boolean;
   inputPeakLevel?: number;
   canInstallPWA?: boolean;
@@ -59,7 +62,6 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
   setTargetLangCode,
   customPrompt,
   setCustomPrompt,
-  defaultPrompt,
   inputClipping: _inputClipping = false,
   inputPeakLevel: _inputPeakLevel = 0,
   canInstallPWA = false,
@@ -72,11 +74,6 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
 }) => {
   const [ping, setPing] = useState<number>(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  // Local string state for the temperature field so the user can type both
-  // "0.3" and "0,3" (comma as decimal separator in European locales) without
-  // the input jumping or losing focus mid-typing.
-  const [tempStr, setTempStr] = useState<string>(() => String(config.temperature));
-  const [tempError, setTempError] = useState<boolean>(false);
   const [helpModalOpen, setHelpModalOpen] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>('...');
   const [showImpressum, setShowImpressum] = useState(false);
@@ -102,28 +99,21 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
     getVersionFromServiceWorker();
   }, []);
 
-  // Keep the display string in sync when config.temperature changes from outside
-  // (e.g. after a hard reset). Only update when we're not actively editing.
-  useEffect(() => {
-    setTempStr(String(config.temperature));
-    setTempError(false);
-  }, [config.temperature]);
-
   const helpContent: Record<string, { title: string; description: string }> = {
     apiKey: {
       title: "API Key",
       description: "The API key is your personal access key to Google Gemini, the AI that translates your speech. You need this key so the app can communicate with the Google service. The key is stored only on your device and is never shared with third parties. You can create a key for free at Google AI Studio."
     },
     languages: {
-      title: "Languages",
-      description: "Here you choose the source and target language for translation. The translation works bidirectionally - the AI automatically detects which of the two languages you are speaking and translates into the other language. The lower window shows the input language so you can see what was recognized, while the upper window shows the translation output."
+      title: "Languages & Mode",
+      description: "Choose the two languages for your conversation. In Two-Way mode, two parallel Gemini 4 Live Translate streams run simultaneously so both speakers are translated hands-free. In One-Way mode, a single continuous stream translates any spoken language into your target language with a quick Swap button on the main screen."
     },
     installApp: {
       title: "Install App",
       description: "Installing as an app on your device offers several advantages: The app starts faster, and you have a convenient icon on your home screen. It also runs in full-screen mode without the browser bar. This is optional but recommended for the best user experience. Note: The app always requires an internet connection to work."
     }
   };
-  
+
   const initialConfigRef = useRef<AudioConfig | null>(null);
   const initialSourceRef = useRef<string>('');
   const initialTargetRef = useRef<string>('');
@@ -164,93 +154,73 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
   }, [isVisible]);
 
   const updateOutputGain = (val: string) => {
-      const num = parseFloat(val);
-      if (!isNaN(num)) {
-          setConfig(prev => ({ ...prev, outputGain: num }));
-      }
+    const num = parseFloat(val);
+    if (!isNaN(num)) {
+      setConfig(prev => ({ ...prev, outputGain: num }));
+    }
   };
 
   const updateSoftClipDrive = (val: string) => {
-      const num = parseFloat(val);
-      if (!isNaN(num)) {
-          setConfig(prev => ({ ...prev, softClipDrive: num }));
-      }
+    const num = parseFloat(val);
+    if (!isNaN(num)) {
+      setConfig(prev => ({ ...prev, softClipDrive: num }));
+    }
   };
 
   const handleClose = () => {
-      if (!hasApiKey) return;
-      
-      // Turn off audio test mode and clear buffer when leaving settings
-      if (config.audioTestMode) {
-        setConfig(prev => ({ ...prev, audioTestMode: false }));
-      }
-      if (clearTestBuffer) {
-        clearTestBuffer();
-      }
+    if (!hasApiKey) return;
 
-      // Ensure VAD numeric fields are always valid numbers before closing.
-      // If the user cleared an input without blurring it first, '' or NaN could be
-      // stored; clamp to safe defaults so the API never receives an invalid value.
-      setConfig(prev => {
-        const prefix = typeof prev.vadPrefixPaddingMs === 'number' && !isNaN(prev.vadPrefixPaddingMs)
-          ? Math.min(500, Math.max(0, prev.vadPrefixPaddingMs))
-          : 100;
-        const silence = typeof prev.vadSilenceDurationMs === 'number' && !isNaN(prev.vadSilenceDurationMs)
-          ? Math.min(2000, Math.max(50, prev.vadSilenceDurationMs))
-          : 500;
-        if (prefix === prev.vadPrefixPaddingMs && silence === prev.vadSilenceDurationMs) return prev;
-        return { ...prev, vadPrefixPaddingMs: prefix, vadSilenceDurationMs: silence };
+    // Turn off audio test mode and clear buffer when leaving settings
+    if (config.audioTestMode) {
+      setConfig(prev => ({ ...prev, audioTestMode: false }));
+    }
+    if (clearTestBuffer) {
+      clearTestBuffer();
+    }
+
+    const configChanged = JSON.stringify(config) !== JSON.stringify(initialConfigRef.current);
+    const langChanged = sourceLangCode !== initialSourceRef.current || targetLangCode !== initialTargetRef.current;
+    const promptChanged = customPrompt !== initialPromptRef.current;
+
+    if (configChanged || langChanged || promptChanged) {
+      logger.ui.info('Settings changed', {
+        configChanged,
+        langChanged,
+        promptChanged,
+        sourceLang: sourceLangCode,
+        targetLang: targetLangCode,
+        voice: config.voiceName,
+        model: config.modelName,
+        translationMode: config.translationMode,
       });
+    }
 
-      const configChanged = JSON.stringify(config) !== JSON.stringify(initialConfigRef.current);
-      const langChanged = sourceLangCode !== initialSourceRef.current || targetLangCode !== initialTargetRef.current;
-      const promptChanged = customPrompt !== initialPromptRef.current;
-      
-      if (configChanged || langChanged || promptChanged) {
-        logger.ui.info('Settings changed', {
-          configChanged,
-          langChanged,
-          promptChanged,
-          sourceLang: sourceLangCode,
-          targetLang: targetLangCode,
-          voice: config.voiceName,
-          model: config.modelName
-        });
-      }
-      
-      onClose(configChanged || langChanged || promptChanged);
+    onClose(configChanged || langChanged || promptChanged);
   };
 
   const resetAdvancedSettings = async () => {
     if (isResetting) return;
     setIsResetting(true);
     logger.ui.info('Reset advanced settings requested');
-    
-    // Save API key before clearing
+
     const savedApiKey = config.userApiKey;
-    
-    // Clear localStorage but preserve API key
     localStorage.removeItem(STORAGE_KEY);
-    
-    // Restore only the API key
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ 
-      config: { userApiKey: savedApiKey } 
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      config: { userApiKey: savedApiKey }
     }));
-    
-    // Clear Service Worker cache
+
     if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
       logger.ui.info('Clearing Service Worker cache');
       navigator.serviceWorker.controller.postMessage('clearCache');
       await new Promise(resolve => setTimeout(resolve, 500));
     }
-    
-    // Clear all caches
+
     if ('caches' in window) {
       const names = await caches.keys();
       logger.ui.info('Clearing browser caches', { count: names.length });
       await Promise.all(names.map(name => caches.delete(name)));
     }
-    
+
     logger.ui.info('Settings reset complete, reloading app');
     window.location.reload();
   };
@@ -264,17 +234,15 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
 
   if (!isVisible) return null;
 
-  const displayPrompt = customPrompt || defaultPrompt;
-
   return (
     <>
     <ImpressumPage isVisible={showImpressum} onClose={() => setShowImpressum(false)} />
     <DatenschutzPage isVisible={showDatenschutz} onClose={() => setShowDatenschutz(false)} />
     <div data-testid="settings-overlay" className="fixed inset-0 z-50 bg-black/95 backdrop-blur-md flex flex-col p-6 items-center animate-in fade-in duration-200 overflow-y-auto">
-      
+
       <div className="flex flex-col items-center mb-6 mt-4">
         <h1 className="text-blue-400 font-bold text-4xl tracking-tighter">Native Translator</h1>
-        <p className="text-zinc-500 text-sm tracking-wide">Intelligent Instant Translator</p>
+        <p className="text-zinc-500 text-sm tracking-wide">Powered by Gemini 4 Live Translate</p>
       </div>
 
       {!hasApiKey && (
@@ -290,7 +258,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
       </h2>
 
       <div className="grid grid-cols-2 gap-4 w-full max-w-lg text-sm font-mono pb-8">
-        
+
         <div className="col-span-2 flex items-center gap-2 mt-2">
           <div className="w-6 h-6 rounded-full bg-blue-600 flex items-center justify-center text-white text-xs font-bold">1</div>
           <span className="text-zinc-300 font-bold">API Key</span>
@@ -298,12 +266,12 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             data-testid="button-help-api-key"
             onClick={() => setHelpModalOpen('apiKey')}
             className="ml-1 text-zinc-500 hover:text-blue-400 transition-colors"
-            aria-label="Hilfe zu API Key"
+            aria-label="Help for API Key"
           >
             <HelpCircle className="w-4 h-4" />
           </button>
         </div>
-        
+
         <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
           <label className="text-zinc-400 block mb-2">Google AI API Key (Gemini)</label>
           <input
@@ -315,15 +283,14 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
               const cleaned = e.target.value.replace(/\s/g, '');
               setConfig(prev => ({ ...prev, userApiKey: cleaned }));
             }}
-            placeholder="AIza..."
+            placeholder="AIza... or AQ...."
             autoComplete="off"
             spellCheck={false}
             className="w-full bg-black text-white p-3 rounded border border-zinc-700 focus:border-green-500 focus:outline-none font-mono"
           />
-          {/* Non-blocking format warning: Google AI keys always start with "AIza" followed by 35 chars */}
-          {config.userApiKey && !/^AIza[0-9A-Za-z_-]{35}$/.test(config.userApiKey) && (
+          {config.userApiKey && !isValidGeminiApiKeyFormat(config.userApiKey) && (
             <p data-testid="warning-api-key-format" className="text-amber-500 text-xs mt-1" role="alert">
-              Key format looks unusual — Google AI Studio keys start with "AIza" and are 39 characters.
+              Key format looks unusual — Google AI Studio keys start with &quot;AIza&quot; or &quot;AQ.&quot;
             </p>
           )}
           <div className="mt-3 flex gap-2.5 bg-green-950/40 border border-green-800/40 rounded-lg p-3">
@@ -352,14 +319,18 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             data-testid="button-help-languages"
             onClick={() => setHelpModalOpen('languages')}
             className="ml-1 text-zinc-500 hover:text-blue-400 transition-colors"
-            aria-label="Hilfe zu Sprachen"
+            aria-label="Help for Languages"
           >
             <HelpCircle className="w-4 h-4" />
           </button>
         </div>
 
         <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-          <label className="text-zinc-400 block mb-2">Source Language (Input)</label>
+          <label className="text-zinc-400 block mb-2">
+            {config.translationMode === 'one-way'
+              ? 'Source Language (Swap Target)'
+              : 'Source Language (Input)'}
+          </label>
           <select
             data-testid="select-source-lang"
             value={sourceLangCode}
@@ -390,6 +361,74 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
           </select>
         </div>
 
+        <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
+          <label className="text-zinc-400 block mb-3">
+            Translation Mode
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="button-mode-two-way"
+              onClick={() => setConfig(prev => ({ ...prev, translationMode: 'two-way' }))}
+              className={`p-3 rounded-lg border text-left transition-all flex flex-col gap-1 ${
+                config.translationMode === 'two-way'
+                  ? 'bg-green-600/20 border-green-500 text-white'
+                  : 'bg-zinc-800/60 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+              }`}
+            >
+              <span className="flex items-center gap-1.5 text-xs font-bold">
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                Two-Way (A ↔ B)
+              </span>
+              <span className="text-[10px] text-zinc-400 leading-snug font-sans">
+                Hands-free conversation via 2 parallel streams
+              </span>
+            </button>
+            <button
+              type="button"
+              data-testid="button-mode-one-way"
+              onClick={() => setConfig(prev => ({ ...prev, translationMode: 'one-way' }))}
+              className={`p-3 rounded-lg border text-left transition-all flex flex-col gap-1 ${
+                config.translationMode === 'one-way'
+                  ? 'bg-blue-600/20 border-blue-500 text-white'
+                  : 'bg-zinc-800/60 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+              }`}
+            >
+              <span className="flex items-center gap-1.5 text-xs font-bold">
+                <ArrowRight className="w-3.5 h-3.5" />
+                One-Way (→ Target)
+              </span>
+              <span className="text-[10px] text-zinc-400 leading-snug font-sans">
+                Continuous live stream with 1-tap swap button
+              </span>
+            </button>
+          </div>
+          {config.translationMode === 'one-way' && (
+            <div className="mt-3 pt-3 border-t border-zinc-800 flex items-center justify-between gap-3">
+              <div className="flex flex-col text-left">
+                <span className="text-white text-xs font-bold">Echo Target Language</span>
+                <span className="text-zinc-500 text-[11px] font-sans">
+                  Pass through speech that is already in the target language (Default: Off)
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="toggle-echo-target-language"
+                onClick={() => setConfig(prev => ({ ...prev, echoTargetLanguage: !prev.echoTargetLanguage }))}
+                className={`w-12 h-7 rounded-full transition-colors relative flex-shrink-0 ${
+                  config.echoTargetLanguage ? 'bg-blue-500' : 'bg-zinc-600'
+                }`}
+              >
+                <div
+                  className={`absolute top-0.5 w-6 h-6 bg-white rounded-full transition-transform ${
+                    config.echoTargetLanguage ? 'left-5' : 'left-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="col-span-2 flex items-center gap-2 mt-4">
           <div className="w-6 h-6 rounded-full bg-blue-600 flex items-center justify-center text-white text-xs font-bold">3</div>
           <span className="text-zinc-300 font-bold">Install App</span>
@@ -397,7 +436,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             data-testid="button-help-install-app"
             onClick={() => setHelpModalOpen('installApp')}
             className="ml-1 text-zinc-500 hover:text-blue-400 transition-colors"
-            aria-label="Hilfe zur App-Installation"
+            aria-label="Help for Install App"
           >
             <HelpCircle className="w-4 h-4" />
           </button>
@@ -408,7 +447,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             const isStandalone = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
             const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
             const isAndroid = /Android/.test(navigator.userAgent);
-            
+
             if (isStandalone) {
               return (
                 <div className="flex items-center gap-3">
@@ -424,7 +463,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                 </div>
               );
             }
-            
+
             if (canInstallPWA) {
               return (
                 <div className="flex items-center justify-between">
@@ -442,7 +481,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                 </div>
               );
             }
-            
+
             if (isIOS) {
               return (
                 <div className="flex flex-col gap-2">
@@ -457,12 +496,12 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                     <svg className="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
                     </svg>
-                    <span>Select "Add to Home Screen"</span>
+                    <span>Select &quot;Add to Home Screen&quot;</span>
                   </div>
                 </div>
               );
             }
-            
+
             if (isAndroid) {
               return (
                 <div className="flex flex-col gap-2">
@@ -477,18 +516,18 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                     <svg className="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
                     </svg>
-                    <span>Select "Add to Home Screen"</span>
+                    <span>Select &quot;Add to Home Screen&quot;</span>
                   </div>
                   <div className="flex items-center gap-2 text-zinc-400 text-sm">
                     <svg className="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                     </svg>
-                    <span>Tap "Install"</span>
+                    <span>Tap &quot;Install&quot;</span>
                   </div>
                 </div>
               );
             }
-            
+
             return (
               <div className="flex flex-col gap-2">
                 <span className="text-white font-bold">Install App</span>
@@ -503,60 +542,84 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
         <div className="col-span-2 text-zinc-500 text-xs uppercase tracking-widest mb-2">Optional Settings</div>
 
         <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-           <label className="text-zinc-400 block mb-3">Voice <span className="text-zinc-600 text-xs">(Default: Aoede)</span></label>
-           <div className="grid grid-cols-2 gap-4">
-              <div>
-                <div className="text-zinc-500 text-xs uppercase tracking-wider mb-2 text-center">♂ Male</div>
-                <div className="flex flex-col gap-2">
-                  {MALE_VOICES.map((v) => (
-                    <button 
-                      key={v.id}
-                      data-testid={`button-voice-${v.id}`}
-                      onClick={() => setConfig(prev => ({...prev, voiceName: v.id}))}
-                      className={`p-2 rounded text-xs font-bold transition-all relative h-9 flex items-center justify-center text-center leading-tight ${config.voiceName === v.id ? 'bg-green-600 text-white' : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'}`}
-                    >
-                      <span className="truncate w-full">{v.label}</span>
-                      {v.recommended && (
-                        <span className="absolute -top-1 -right-1 bg-blue-500 text-white text-[8px] px-1 rounded-sm">TOP</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+          <label className="text-zinc-400 block mb-3">
+            Voice <span className="text-zinc-600 text-xs">(Default: Instant Voice Replication)</span>
+          </label>
+          <div className="mb-3">
+            <button
+              type="button"
+              data-testid="button-voice-replicate"
+              onClick={() => setConfig(prev => ({ ...prev, voiceName: VOICE_REPLICATE_ID }))}
+              className={`w-full p-2.5 rounded text-xs font-bold transition-all relative flex items-center justify-center gap-2 ${
+                config.voiceName === VOICE_REPLICATE_ID
+                  ? 'bg-green-600 text-white'
+                  : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700 border border-zinc-700'
+              }`}
+            >
+              <Sparkles className="w-4 h-4 shrink-0" />
+              <span>Instant Voice Replication (Match Speaker)</span>
+              <span className="absolute -top-1 -right-1 bg-blue-500 text-white text-[8px] px-1 rounded-sm">TOP</span>
+            </button>
+            <p className="text-zinc-500 text-[10px] mt-1.5 text-center font-sans">
+              Preserves the speaker&apos;s tone &amp; voice — or choose a fixed preset voice below
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <div className="text-zinc-500 text-xs uppercase tracking-wider mb-2 text-center">♂ Male</div>
+              <div className="flex flex-col gap-2">
+                {MALE_VOICES.map((v) => (
+                  <button
+                    key={v.id}
+                    data-testid={`button-voice-${v.id}`}
+                    onClick={() => setConfig(prev => ({ ...prev, voiceName: v.id }))}
+                    className={`p-2 rounded text-xs font-bold transition-all relative h-9 flex items-center justify-center text-center leading-tight ${config.voiceName === v.id ? 'bg-green-600 text-white' : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'}`}
+                  >
+                    <span className="truncate w-full">{v.label}</span>
+                  </button>
+                ))}
               </div>
-              <div>
-                <div className="text-zinc-500 text-xs uppercase tracking-wider mb-2 text-center">♀ Female</div>
-                <div className="flex flex-col gap-2">
-                  {FEMALE_VOICES.map((v) => (
-                    <button 
-                      key={v.id}
-                      data-testid={`button-voice-${v.id}`}
-                      onClick={() => setConfig(prev => ({...prev, voiceName: v.id}))}
-                      className={`p-2 rounded text-xs font-bold transition-all relative h-9 flex items-center justify-center text-center leading-tight ${config.voiceName === v.id ? 'bg-green-600 text-white' : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'}`}
-                    >
-                      <span className="truncate w-full">{v.label}</span>
-                      {v.recommended && (
-                        <span className="absolute -top-1 -right-1 bg-blue-500 text-white text-[8px] px-1 rounded-sm">TOP</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+            </div>
+            <div>
+              <div className="text-zinc-500 text-xs uppercase tracking-wider mb-2 text-center">♀ Female</div>
+              <div className="flex flex-col gap-2">
+                {FEMALE_VOICES.map((v) => (
+                  <button
+                    key={v.id}
+                    data-testid={`button-voice-${v.id}`}
+                    onClick={() => setConfig(prev => ({ ...prev, voiceName: v.id }))}
+                    className={`p-2 rounded text-xs font-bold transition-all relative h-9 flex items-center justify-center text-center leading-tight ${config.voiceName === v.id ? 'bg-green-600 text-white' : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'}`}
+                  >
+                    <span className="truncate w-full">{v.label}</span>
+                  </button>
+                ))}
               </div>
-           </div>
+            </div>
+          </div>
         </div>
 
-        <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-          <div className="flex items-center justify-between">
+        <div
+          data-testid="card-funny-mode-disabled"
+          className="bg-zinc-900/60 p-4 rounded-lg border border-zinc-800/80 col-span-2 opacity-60"
+        >
+          <div className="flex items-center justify-between gap-3">
             <div className="flex flex-col text-left">
-              <span className="text-white text-sm">Funny Mode</span>
+              <div className="flex items-center gap-2">
+                <span className="text-zinc-400 text-sm font-semibold">Funny Mode</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-500 border border-zinc-700/80 font-sans">
+                  Unavailable on Gemini 4
+                </span>
+              </div>
               <span className="text-zinc-500 text-xs">Add a fun personality to translations</span>
             </div>
             <select
               data-testid="select-funny-mode"
-              value={config.funnyMode}
-              onChange={(e) => setConfig(prev => ({ ...prev, funnyMode: e.target.value as FunnyMode }))}
-              className="bg-zinc-800 text-white px-3 py-2 rounded border border-zinc-700 focus:border-green-500 focus:outline-none text-sm max-w-[180px]"
+              value="off"
+              disabled
+              aria-disabled="true"
+              className="bg-zinc-900 text-zinc-500 px-3 py-2 rounded border border-zinc-800 text-sm max-w-[180px] cursor-not-allowed"
             >
-              <option value="off">Off (Default)</option>
+              <option value="off">Off (Disabled)</option>
               <option value="random">Random</option>
               <option value="Dramatic">Dramatic</option>
               <option value="Clickbait">Clickbait</option>
@@ -565,14 +628,8 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
               <option value="Professor">Professor</option>
             </select>
           </div>
-          <p className="text-zinc-500 text-xs mt-2">
-            {config.funnyMode === 'off' && ''}
-            {config.funnyMode === 'random' && '→ New personality is chosen each session from all available modes.'}
-            {config.funnyMode === 'Dramatic' && '→ Telenovela style with extreme emotions.'}
-            {config.funnyMode === 'Clickbait' && '→ OMG! Everything is sensational!'}
-            {config.funnyMode === 'Opposite' && '→ Lie mode - says the opposite of what was said.'}
-            {config.funnyMode === 'Rambling' && '→ Long, winding sentences before getting to the point.'}
-            {config.funnyMode === 'Professor' && '→ Obscure scholarly vocabulary, nearly incomprehensible.'}
+          <p className="text-zinc-500 text-[11px] mt-2 font-sans">
+            Gemini 4 Live Translate ignores stylistic &amp; persona prompts, so Funny Mode is currently disabled and not sent to the API. Kept here for future models.
           </p>
         </div>
 
@@ -583,10 +640,10 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             className="w-full flex items-center justify-between p-4 bg-zinc-800/50 rounded-lg border border-zinc-700 hover:bg-zinc-800 transition-colors"
           >
             <span className="text-zinc-300 font-bold">Advanced Settings</span>
-            <svg 
-              className={`w-5 h-5 text-zinc-400 transition-transform ${advancedOpen ? 'rotate-180' : ''}`} 
-              fill="none" 
-              stroke="currentColor" 
+            <svg
+              className={`w-5 h-5 text-zinc-400 transition-transform ${advancedOpen ? 'rotate-180' : ''}`}
+              fill="none"
+              stroke="currentColor"
               viewBox="0 0 24 24"
             >
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
@@ -603,7 +660,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                   {latency > 0 ? `${latency}ms` : '--'}
                 </p>
               </div>
-              <p className="text-zinc-600 text-[10px] mb-2">Last audio sent → First response audio</p>
+              <p className="text-zinc-600 text-[10px] mb-2">Approx. last speech-level frame → First response packet; excludes device playback delay</p>
               <div className="flex justify-between items-center mb-1">
                 <p className="text-zinc-500">Network RTT</p>
                 <p className={`font-mono ${getPingColor()}`}>
@@ -614,53 +671,28 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             </div>
 
             <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-              <label className="text-zinc-400 block mb-3">Start Sensitivity</label>
-              <div className="flex items-center justify-between">
-                <div className="flex flex-col">
-                  <span className="text-white text-sm">Speech Detection Sensitivity</span>
-                  <span className="text-zinc-500 text-xs">Sensitivity for speech start. Default: Low</span>
-                </div>
-                <div className="flex gap-1">
-                  {(['low', 'high'] as const).map((level) => (
-                    <button
-                      key={level}
-                      data-testid={`button-vad-sensitivity-${level}`}
-                      onClick={() => setConfig(prev => ({ ...prev, vadStartSensitivity: level }))}
-                      className={`px-3 h-8 rounded text-xs font-bold transition-all ${
-                        config.vadStartSensitivity === level 
-                          ? 'bg-green-600 text-white' 
-                          : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'
-                      }`}
-                    >
-                      {level === 'low' ? 'Low' : 'High'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
               <div className="flex justify-between mb-2">
                 <div className="flex flex-col">
-                  <label className="text-zinc-400">Input Buffer Size <span className="text-zinc-600 text-xs">(Default: 960 = 20ms)</span></label>
-                  <span className="text-zinc-500 text-xs">Samples per audio chunk at 48kHz. Lower = less latency, higher = more stable</span>
+                  <label className="text-zinc-400">
+                    Input Buffer Size <span className="text-zinc-600 text-xs">(Default: {AUDIO_CONFIG.TRANSLATE_INPUT_BUFFER_SIZE} = 100ms)</span>
+                  </label>
+                  <span className="text-zinc-500 text-xs">Samples per audio chunk at 48kHz. Google recommends 100ms for Gemini 4 Live Translate</span>
                 </div>
                 <span className="text-white font-bold font-mono">{config.inputBufferSize} <span className="text-zinc-500 text-xs">({(config.inputBufferSize / 48).toFixed(1)}ms)</span></span>
               </div>
-              <div className="flex gap-2 mt-2">
+              <div className="flex gap-1.5 mt-2">
                 {[
-                  { value: 768, label: '768', sublabel: '16ms', top: false },
-                  { value: 960, label: '960', sublabel: '20ms', top: true },
-                  { value: 1152, label: '1152', sublabel: '24ms', top: false },
+                  { value: 960, label: '960', sublabel: '20ms', top: false },
                   { value: 1920, label: '1920', sublabel: '40ms', top: false },
+                  { value: 4800, label: '4800', sublabel: '100ms', top: true },
                 ].map((opt) => (
                   <button
                     key={opt.value}
                     data-testid={`button-buffer-size-${opt.value}`}
                     onClick={() => setConfig(prev => ({ ...prev, inputBufferSize: opt.value }))}
                     className={`flex-1 py-2 px-1 rounded text-xs font-bold transition-all flex flex-col items-center relative ${
-                      config.inputBufferSize === opt.value 
-                        ? 'bg-blue-600 text-white' 
+                      config.inputBufferSize === opt.value
+                        ? 'bg-blue-600 text-white'
                         : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'
                     }`}
                   >
@@ -672,213 +704,96 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                   </button>
                 ))}
               </div>
-              <p className="text-zinc-600 text-[10px] mt-2">
-                On mobile networks, values other than 20ms and 40ms may introduce additional latency.
-              </p>
+            </div>
+
+            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
+              <div className="flex justify-between mb-2">
+                <div className="flex flex-col">
+                  <label className="text-zinc-400">Output Gain (Speaker)</label>
+                  <span className="text-zinc-600 text-xs">Default: 125%</span>
+                </div>
+                <span className="text-white font-bold">{Math.round((config.outputGain / 2) * 100)}%</span>
+              </div>
+              <input
+                type="range" min="0.5" max="3.0" step="0.1"
+                value={config.outputGain}
+                onChange={(e) => updateOutputGain(e.target.value)}
+                className="w-full accent-green-500 h-2 bg-zinc-700 rounded-lg appearance-none cursor-pointer"
+                data-testid="slider-output-gain"
+              />
+            </div>
+
+            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
+              <div className="flex justify-between mb-2">
+                <label className="text-zinc-400">Soft Clipping <span className="text-zinc-600 text-xs">(Default: 1.5)</span></label>
+                <span className="text-white font-bold">{config.softClipDrive.toFixed(1)}</span>
+              </div>
+              <input
+                type="range" min="1.0" max="3.0" step="0.1"
+                value={config.softClipDrive}
+                onChange={(e) => updateSoftClipDrive(e.target.value)}
+                className="w-full accent-blue-500 h-2 bg-zinc-700 rounded-lg appearance-none cursor-pointer"
+                data-testid="slider-soft-clip-drive"
+              />
+              <p className="text-zinc-600 text-[10px] mt-1">Saturation curve to avoid digital clipping (1.0 = linear, 3.0 = strong)</p>
             </div>
 
             <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
               <div className="flex justify-between items-center mb-2">
-                <div className="flex flex-col text-left">
-                  <label className="text-zinc-400 flex items-center gap-2">
-                    Context Window Trigger
-                    <span className="text-zinc-600 text-xs">(Default: 0)</span>
-                    <span className="bg-amber-500/20 text-amber-400 text-[9px] font-bold px-1.5 py-0.5 rounded border border-amber-500/40 tracking-wide">ALPHA</span>
-                  </label>
-                  <span className="text-zinc-500 text-xs">Compresses context above this token threshold (≈ 25 tok/s audio). Keeps latency low during long sessions. 0 = off.</span>
-                </div>
-                <input 
-                  type="number"
-                  min="0"
-                  max="1000000"
-                  value={config.triggerTokens} 
-                  onChange={(e) => setConfig(prev => ({ ...prev, triggerTokens: Math.max(0, parseInt(e.target.value) || 0) }))}
-                  className="w-24 bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-white font-mono text-sm focus:outline-none focus:border-blue-500"
-                  data-testid="input-trigger-tokens"
-                />
+                <label className="text-zinc-400">Model</label>
+                {config.modelName !== GEMINI_DEFAULTS.MODEL && (
+                  <button
+                    type="button"
+                    data-testid="button-model-reset"
+                    onClick={() => setConfig(prev => ({
+                      ...prev,
+                      modelName: GEMINI_DEFAULTS.MODEL,
+                      inputBufferSize: AUDIO_CONFIG.TRANSLATE_INPUT_BUFFER_SIZE,
+                    }))}
+                    className="text-xs text-blue-400 hover:text-blue-300"
+                  >
+                    Reset to Default
+                  </button>
+                )}
               </div>
-            </div>
-
-            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-              <label className="text-zinc-400 block mb-3">
-                Voice Activity Detection (VAD)
-              </label>
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex flex-col">
-                    <span className="text-sm text-zinc-500">Prefix Padding</span>
-                    <span className="text-zinc-600 text-xs">Delay before speech start (0–500ms). Default: 50ms</span>
-                  </div>
-                  <input
-                    data-testid="input-vad-prefix"
-                    type="number"
-                    min="0"
-                    max="500"
-                    step="10"
-                    disabled
-                    value={config.vadPrefixPaddingMs}
-                    onChange={(e) => {
-                      const val = parseInt(e.target.value);
-                      if (!isNaN(val)) setConfig(prev => ({ ...prev, vadPrefixPaddingMs: val }));
-                    }}
-                    onBlur={(e) => {
-                      const val = parseInt(e.target.value);
-                      const clamped = isNaN(val) ? 0 : Math.min(500, Math.max(0, val));
-                      setConfig(prev => ({ ...prev, vadPrefixPaddingMs: clamped }));
-                    }}
-                    className="w-20 h-8 text-center px-2 rounded border font-mono bg-zinc-900 text-zinc-600 border-zinc-800 cursor-not-allowed opacity-50"
-                  />
-                </div>
-                <div className="flex items-center justify-between">
-                  <div className="flex flex-col">
-                    <span className="text-sm text-zinc-500">Silence Duration</span>
-                    <span className="text-zinc-600 text-xs">Pause to end turn (50-2000ms). Default: 300ms</span>
-                  </div>
-                  <input
-                    data-testid="input-vad-silence"
-                    type="number"
-                    min="50"
-                    max="2000"
-                    step="50"
-                    disabled
-                    value={config.vadSilenceDurationMs}
-                    onChange={(e) => {
-                      const val = parseInt(e.target.value);
-                      if (!isNaN(val)) setConfig(prev => ({ ...prev, vadSilenceDurationMs: val }));
-                    }}
-                    onBlur={(e) => {
-                      const val = parseInt(e.target.value);
-                      const clamped = isNaN(val) ? 300 : Math.min(2000, Math.max(50, val));
-                      setConfig(prev => ({ ...prev, vadSilenceDurationMs: clamped }));
-                    }}
-                    className="w-20 h-8 text-center px-2 rounded border font-mono bg-zinc-900 text-zinc-600 border-zinc-800 cursor-not-allowed opacity-50"
-                  />
-                </div>
-              </div>
-              <p className="text-zinc-700 text-xs mt-2">These settings are currently inactive and have been disabled.</p>
-            </div>
-
-            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-                <div className="flex justify-between mb-2">
-                    <div className="flex flex-col">
-                      <label className="text-zinc-400">Output Gain (Speaker)</label>
-                      <span className="text-zinc-600 text-xs">Default: 125%</span>
-                    </div>
-                    <span className="text-white font-bold">{Math.round((config.outputGain / 2) * 100)}%</span>
-                </div>
-                <input 
-                    type="range" min="0.5" max="3.0" step="0.1" 
-                    value={config.outputGain} 
-                    onChange={(e) => updateOutputGain(e.target.value)}
-                    className="w-full accent-green-500 h-2 bg-zinc-700 rounded-lg appearance-none cursor-pointer"
-                    data-testid="slider-output-gain"
-                />
-            </div>
-
-            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-                <div className="flex justify-between mb-2">
-                    <label className="text-zinc-400">Soft Clipping <span className="text-zinc-600 text-xs">(Default: 1.5)</span></label>
-                    <span className="text-white font-bold">{config.softClipDrive.toFixed(1)}</span>
-                </div>
-                <input 
-                    type="range" min="1.0" max="3.0" step="0.1" 
-                    value={config.softClipDrive} 
-                    onChange={(e) => updateSoftClipDrive(e.target.value)}
-                    className="w-full accent-blue-500 h-2 bg-zinc-700 rounded-lg appearance-none cursor-pointer"
-                    data-testid="slider-soft-clip-drive"
-                />
-                <p className="text-zinc-600 text-[10px] mt-1">Saturation curve to avoid digital clipping (1.0 = linear, 3.0 = strong)</p>
-            </div>
-
-            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-              <label className="text-zinc-400 block mb-2">Model</label>
               <input
                 data-testid="input-model-name"
                 type="text"
                 value={config.modelName}
                 onChange={(e) => setConfig(prev => ({ ...prev, modelName: e.target.value }))}
-                placeholder="gemini-3.1-flash-live-preview"
+                placeholder={GEMINI_DEFAULTS.MODEL}
                 className="w-full bg-black text-white p-3 rounded border border-zinc-700 focus:border-green-500 focus:outline-none font-mono text-xs"
               />
               <p className="text-zinc-600 text-xs mt-2">
-                Gemini Live API model ID. Default: gemini-3.1-flash-live-preview
+                Gemini 4 Live Translate model ID (v1beta). Default: {GEMINI_DEFAULTS.MODEL}
               </p>
             </div>
 
             <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-                <div className="flex justify-between mb-2">
-                    <label className="text-zinc-400">System Prompt</label>
-                    {customPrompt && (
-                      <button 
-                        onClick={() => setCustomPrompt('')}
-                        className="text-xs text-zinc-500 hover:text-white"
-                      >
-                        Reset
-                      </button>
-                    )}
-                </div>
-                <textarea 
-                    data-testid="textarea-system-prompt"
-                    value={displayPrompt}
-                    onChange={(e) => setCustomPrompt(e.target.value)}
-                    maxLength={800}
-                    className="w-full h-32 bg-black text-xs text-zinc-300 p-3 rounded border border-zinc-700 focus:border-green-500 focus:outline-none font-mono leading-relaxed"
-                    placeholder="Enter AI instructions here..."
-                />
-                <p className="text-zinc-500 text-[10px] mt-2">
-                  Placeholders: <code className="text-zinc-400">{'{source}'}</code> = Source language, <code className="text-zinc-400">{'{target}'}</code> = Target language
-                </p>
-            </div>
-
-            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-              <label className="text-zinc-400 block mb-3">Model Settings</label>
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex flex-col text-left">
-                    <span className="text-white text-sm">Temperature</span>
-                    <span className="text-zinc-500 text-xs">
-                      Creativity (0 = precise, 2 = creative) · Default: 0.7 · Comma or period accepted
-                    </span>
-                    {tempError && (
-                      <span className="text-red-400 text-xs mt-0.5">Enter a value between 0 and 2 (e.g. 0.3 or 0,3)</span>
-                    )}
-                  </div>
-                  <input
-                    data-testid="input-temperature"
-                    type="text"
-                    inputMode="decimal"
-                    value={tempStr}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setTempStr(raw);
-                      // Normalise: replace comma with period so parseFloat works
-                      const normalised = raw.replace(',', '.');
-                      const val = parseFloat(normalised);
-                      if (!isNaN(val) && val >= 0 && val <= 2) {
-                        setTempError(false);
-                        setConfig(prev => ({ ...prev, temperature: val }));
-                      } else {
-                        setTempError(raw !== '' && raw !== '.' && raw !== ',');
-                      }
-                    }}
-                    onBlur={() => {
-                      const normalised = tempStr.replace(',', '.');
-                      const val = parseFloat(normalised);
-                      if (isNaN(val) || val < 0 || val > 2) {
-                        // Revert to last valid value
-                        setTempStr(String(config.temperature));
-                        setTempError(false);
-                      } else {
-                        const clamped = Math.min(2, Math.max(0, val));
-                        setTempStr(String(clamped));
-                        setTempError(false);
-                        setConfig(prev => ({ ...prev, temperature: clamped }));
-                      }
-                    }}
-                    className={`w-20 h-8 bg-black text-white text-center px-2 rounded border focus:outline-none font-mono ${tempError ? 'border-red-500 focus:border-red-500' : 'border-zinc-700 focus:border-green-500'}`}
-                  />
-                </div>
+              <div className="flex justify-between mb-2">
+                <label className="text-zinc-400">System Instruction / Glossary (Optional)</label>
+                {customPrompt && (
+                  <button
+                    onClick={() => setCustomPrompt('')}
+                    className="text-xs text-zinc-500 hover:text-white"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
+              <textarea
+                data-testid="textarea-system-prompt"
+                value={customPrompt}
+                onChange={(e) => setCustomPrompt(e.target.value)}
+                maxLength={800}
+                className="w-full h-28 bg-black text-xs text-zinc-300 p-3 rounded border border-zinc-700 focus:border-green-500 focus:outline-none font-mono leading-relaxed"
+                placeholder="Optional glossary or terminology rules (e.g. Translate 'train station' as 'Hauptbahnhof'. Keep product names untranslated.)"
+              />
+              <p className="text-zinc-500 text-[10px] mt-2 font-sans">
+                Works for glossary &amp; terminology on Gemini 4 Live Translate (style/persona prompts are ignored). Placeholders:{' '}
+                <code className="text-zinc-400 font-mono">{'{source}'}</code>,{' '}
+                <code className="text-zinc-400 font-mono">{'{target}'}</code>
+              </p>
             </div>
 
             <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2 flex items-center justify-between">
@@ -949,7 +864,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                       const current = logger.exportLogs(400_000);
                       const prev = logger.getPreviousSessionLog();
                       const combined = prev
-                        ? `${current}\n\n${'─'.repeat(60)}\nLETZTE SITZUNG\n${'─'.repeat(60)}\n${prev}`
+                        ? `${current}\n\n${'─'.repeat(60)}\nPREVIOUS SESSION\n${'─'.repeat(60)}\n${prev}`
                         : current;
                       navigator.clipboard.writeText(combined).then(() => {
                         setCopyStatus('ok');
@@ -1072,7 +987,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                 {isResetting ? 'Resetting…' : 'Reset Settings & Cache'}
               </button>
               <p className="text-zinc-600 text-[10px] mt-1">
-                Resets model, prompt, temperature, VAD, noise suppression, and context settings.
+                Resets model, voice, translation mode, glossary context, and audio settings.
               </p>
             </div>
           </>
@@ -1084,8 +999,8 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
         onClick={handleClose}
         disabled={!hasApiKey}
         className={`mt-2 mb-6 px-8 py-3 font-bold rounded-full transition-all shrink-0 ${
-          hasApiKey 
-            ? 'bg-white text-black hover:bg-zinc-200 active:scale-95' 
+          hasApiKey
+            ? 'bg-white text-black hover:bg-zinc-200 active:scale-95'
             : 'bg-zinc-700 text-zinc-500 cursor-not-allowed'
         }`}
       >
@@ -1121,7 +1036,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
               data-testid="button-close-help-modal"
               onClick={() => setHelpModalOpen(null)}
               className="absolute top-3 right-3 text-zinc-500 hover:text-white transition-colors"
-              aria-label="Hilfe schließen"
+              aria-label="Close help"
             >
               <X className="w-5 h-5" />
             </button>
@@ -1137,7 +1052,7 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
               onClick={() => setHelpModalOpen(null)}
               className="mt-4 w-full py-2 bg-blue-600 text-white text-sm font-bold rounded hover:bg-blue-500 transition-colors"
             >
-              Verstanden
+              Got it
             </button>
           </div>
         </div>

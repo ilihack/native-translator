@@ -16,9 +16,9 @@ export default defineConfig({
         app: path.resolve(cwd, 'client/app.html'),
       },
       output: {
-        manualChunks: {
+        manualChunks(id) {
           // Vendor chunks: long-term cacheable, only re-downloaded when their versions change
-          'vendor-react': ['react', 'react-dom'],
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react';
           // @google/genai is dynamically imported in useLiveSession — Rollup
           // splits it automatically and it is NOT added to <link rel="modulepreload">,
           // so it does not block first paint or Time to Interactive on slow networks.
@@ -32,10 +32,6 @@ export default defineConfig({
     strictPort: true,
   },
   plugins: [react()],
-  define: {
-    'process.env.API_KEY': JSON.stringify(process.env.GEMINI_API_KEY),
-    'process.env.GEMINI_API_KEY': JSON.stringify(process.env.GEMINI_API_KEY)
-  },
   resolve: {
     alias: {
       '@': path.resolve(cwd, 'client/src'),

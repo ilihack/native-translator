@@ -1,4 +1,4 @@
-const CACHE_NAME = 'native-translator-v7.0.0';
+const CACHE_NAME = 'native-translator-v2026.10.23.1';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

@@ -13,12 +13,19 @@ interface BeforeInstallPromptEvent extends Event {
   readonly userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+declare global {
+  interface WindowEventMap {
+    beforeinstallprompt: BeforeInstallPromptEvent;
+  }
+}
+
 import { ConnectionStatus } from './types';
 import { useLiveSession } from './hooks/useLiveSession';
 import Visualizer from './components/Visualizer';
 import { Toaster } from '@/components/ui/toaster';
 import { ServiceWorkerUpdateToast } from '@/components/ServiceWorkerUpdateToast';
 import { logger } from './utils/logger';
+import { ArrowUpDown } from 'lucide-react';
 
 import { ImpressumPage, DatenschutzPage } from './components/LegalPages';
 
@@ -59,15 +66,13 @@ const App: React.FC = () => {
     setTargetLangCode,
     sourceLang,
     targetLang,
+    swapLanguages,
     customPrompt,
     setCustomPrompt,
-    defaultPrompt,
     hardReset,
     inputClipping,
     inputPeakLevel,
     errorMessage,
-    sameScript,
-    lastTextType,
     isOnline,
     audioTestReady,
     isPlayingTestAudio,
@@ -259,13 +264,9 @@ const App: React.FC = () => {
   }`;
   const TEXT_STYLE_BASE = "text-3xl md:text-5xl font-medium leading-tight min-h-[1.2em] transition-all duration-300 ease-in-out";
   const PLACEHOLDER_STYLE = "text-zinc-200 font-bold text-4xl md:text-6xl animate-pulse opacity-90 drop-shadow-md";
-  // Output is blue, Input is white
-  // For sameScript: both fields show same text, color based on whether it's output or input
-  const isOutputText = lastTextType === 'output';
-  // For sameScript mode: Input = white on both sides, Output = blue on both sides
-  // For different scripts: top always blue, bottom always white
-  const topTextColor = sameScript ? (isOutputText ? "text-blue-400" : "text-white") : "text-blue-400";
-  const bottomTextColor = sameScript ? (isOutputText ? "text-blue-400" : "text-white") : "text-white";
+  // Top pane displays target language (blue), bottom pane displays source language (white)
+  const topTextColor = "text-blue-400";
+  const bottomTextColor = "text-white";
 
   // Dynamic placeholders based on connection status - now include language name
   const isActive = status === ConnectionStatus.CONNECTED;
@@ -304,6 +305,20 @@ const App: React.FC = () => {
         </div>
       )}
 
+      {/* SWAP DIRECTION BUTTON (Bottom Left, One-Way Live Translate mode only) */}
+      {config.translationMode === 'one-way' && (
+        <button
+          onClick={(e) => { e.stopPropagation(); void swapLanguages(); }}
+          className="absolute bottom-[27px] left-3 z-40 h-12 px-3 bg-zinc-800/60 rounded-md flex items-center gap-1.5 text-zinc-300 hover:bg-zinc-700/80 hover:text-white backdrop-blur-md transition-all shadow-md border border-zinc-700/50 text-xs font-mono"
+          data-testid="button-swap-languages"
+          aria-label="Swap translation direction"
+          title="Swap translation direction"
+        >
+          <ArrowUpDown className="w-4 h-4 text-blue-400" />
+          <span>{targetLang.code.toUpperCase()}</span>
+        </button>
+      )}
+
       {/* SETTINGS BUTTON (Bottom Right) */}
       <button 
         onClick={(e) => { e.stopPropagation(); setShowSettings(!showSettings); }} 
@@ -332,7 +347,6 @@ const App: React.FC = () => {
             setTargetLangCode={setTargetLangCode}
             customPrompt={customPrompt}
             setCustomPrompt={setCustomPrompt}
-            defaultPrompt={defaultPrompt}
             inputClipping={inputClipping}
             inputPeakLevel={inputPeakLevel}
             canInstallPWA={!!deferredPrompt}
@@ -438,7 +452,7 @@ const App: React.FC = () => {
                 hasInteracted={hasInteracted}
                 inputAnalyserRef={inputAnalyserRef}
                 outputAnalyserRef={outputAnalyserRef}
-                isMicLocked={isPlayingAudioRef.current}
+                isMicLocked={isPlayingAudioRef.current && config.translationMode !== 'one-way'}
                 isInputMuted={isInputMuted}
                 onToggleInputMute={handleToggleInputMute}
             />

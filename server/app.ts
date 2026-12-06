@@ -63,7 +63,7 @@ app.use((_req, res, next) => {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
     res.setHeader('Content-Security-Policy', [
       "default-src 'self'",
-      "script-src 'self'",
+      `script-src 'self' ${(app.get('inlineScriptHashes') ?? []).join(' ')}`.trim(),
       "style-src 'self' 'unsafe-inline'",
       "connect-src 'self' wss://generativelanguage.googleapis.com https://generativelanguage.googleapis.com",
       "worker-src blob: 'self'",

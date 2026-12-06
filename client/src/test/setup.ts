@@ -7,7 +7,7 @@
  *   - window.matchMedia  (used by Radix UI / shadcn components)
  *   - ResizeObserver     (used by some Radix primitives)
  */
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 
 // ─── Browser-only shims (jsdom environment only) ─────────────────────────────
 // Guard against running in Node environment (e.g. server tests with

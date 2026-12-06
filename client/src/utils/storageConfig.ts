@@ -1,21 +1,17 @@
 /**
  * Config deserialization helpers shared between useLiveSession and test suites.
- * Keeping these functions in a standalone module allows them to be unit-tested
- * without importing the full useLiveSession hook (which carries AudioContext,
- * WebSocket, and AudioWorklet side-effects that are hard to mock in jsdom).
- *
- * @exports AUDIO_CONFIG_KEYS  — ordered allowlist of every valid AudioConfig key
- * @exports sanitizeStorageConfig — strips unknown/dangerous keys from raw storage objects
+ * Enforces an allowlist of active Gemini 4 Live Translate settings and automatically
+ * upgrades legacy Gemini 2.5 / 3.1 / 3.8 model IDs while stripping obsolete 3.x fields.
+ * @exports AUDIO_CONFIG_KEYS, sanitizeStorageConfig
  */
 
 import type { AudioConfig } from '../hooks/useLiveSession';
+import { GEMINI_DEFAULTS } from '../config';
 
 /**
  * Ordered allowlist of every key that may legally appear in a persisted AudioConfig.
- * Any key NOT in this list will be silently dropped by sanitizeStorageConfig(), which:
- *   (a) prevents legacy fields (e.g. proactiveMode) from leaking into session config;
- *   (b) neutralises localStorage-manipulation attacks that attempt to inject __proto__,
- *       constructor, prototype or unexpected session parameters.
+ * Any key NOT in this list (including obsolete Gemini 3.x fields like VAD, temperature,
+ * triggerTokens, funnyMode, or attacker-injected __proto__/constructor keys) is silently dropped.
  */
 export const AUDIO_CONFIG_KEYS: ReadonlyArray<keyof AudioConfig> = [
   'noiseSuppression',
@@ -26,19 +22,22 @@ export const AUDIO_CONFIG_KEYS: ReadonlyArray<keyof AudioConfig> = [
   'showDebugInfo',
   'userApiKey',
   'modelName',
-  'vadPrefixPaddingMs',
-  'vadSilenceDurationMs',
-  'vadStartSensitivity',
-  'temperature',
   'audioTestMode',
   'inputBufferSize',
-  'triggerTokens',
-  'funnyMode',
+  'translationMode',
+  'echoTargetLanguage',
 ] as const;
+
+const PREVIOUS_DEFAULT_MODELS = [
+  'gemini-3.8-live',
+  'gemini-3.1-flash-live-preview',
+  'gemini-live-2.5-flash-preview',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
+];
 
 /**
  * Returns a copy of `raw` containing only the keys present in AUDIO_CONFIG_KEYS.
- * Non-string/unknown input is treated as an empty object.
+ * Non-object inputs are treated as an empty object.
  */
 export function sanitizeStorageConfig(raw: Record<string, unknown>): Partial<AudioConfig> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -48,6 +47,18 @@ export function sanitizeStorageConfig(raw: Record<string, unknown>): Partial<Aud
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (clean as any)[key] = (raw as any)[key];
     }
+  }
+  // Upgrade previous 2.5 / 3.1 / 3.8 defaults to Gemini 4 Live Translate while preserving custom 4.x model IDs.
+  if (typeof clean.modelName !== 'string' || !clean.modelName.trim() ||
+      PREVIOUS_DEFAULT_MODELS.includes(clean.modelName)) {
+    if ('modelName' in clean) clean.modelName = GEMINI_DEFAULTS.MODEL;
+  }
+  if ('translationMode' in clean &&
+      clean.translationMode !== 'two-way' && clean.translationMode !== 'one-way') {
+    clean.translationMode = 'two-way';
+  }
+  if ('echoTargetLanguage' in clean && typeof clean.echoTargetLanguage !== 'boolean') {
+    clean.echoTargetLanguage = Boolean(clean.echoTargetLanguage);
   }
   return clean;
 }

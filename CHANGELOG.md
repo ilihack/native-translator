@@ -7,6 +7,36 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ---
 
+## [2.0.0] — 2026-12-06
+
+### Added
+- **Gemini 4 Live Translate (`gemini-4-live-translate`, `v1beta`)** powered by `@google/genai` 3 with native `translationConfig` continuous speech-to-speech streaming.
+- **Instant Voice Replication** (`voiceName: 'replicate'`, default) preserving the speaker's vocal tone and cadence, alongside all HD preset voices.
+- **Two-Way & One-Way translation modes:**
+  - **Two-Way (default):** Two parallel `gemini-4-live-translate` streams (`A → B` & `B → A`, `echoTargetLanguage: false`) coordinated by `DualSessionRouter` with Int16 RMS noise-floor gating, acquire-threshold blip suppression, `inputTranscription.languageCode` routing, and immediate blip preemption.
+  - **One-Way:** Single full-duplex continuous stream with optional `echoTargetLanguage` toggle and a 1-tap direction swap button on the main screen.
+- Support for both `AIza…` and `AQ.…` Google AI API key formats in client-side validation.
+- Unit & integration tests for `DualSessionRouter`, `calculateRmsFromPcmBytes`, `buildLiveConfig`, `SettingsOverlay`, and continuous-stream `player.worklet.ts` (141 passing tests).
+
+### Changed
+- Migrated exclusively to the Gemini 4 Live Translate series; saved configurations from previous default models (`gemini-3.8-live` and earlier) migrate automatically to `gemini-4-live-translate` without losing API keys or preferences, while obsolete 3.x fields (`vad*`, `temperature`, `topP`, `topK`, `triggerTokens`) are stripped.
+- **Funny Mode** is displayed greyed-out (`Unavailable on Gemini 4`) in Settings and not sent to the API, because `gemini-4-live-translate` ignores stylistic/persona prompts; personality definitions remain preserved in code for future models.
+- **System Instruction / Glossary** remains active under Advanced Settings specifically for glossary and terminology overrides.
+- Updated input framing to Google's recommended 100 ms cadence (`4800` samples at 48 kHz) and continuous-stream natural utterance completion (`STREAM_END_SILENCE_MS`).
+- Updated dependencies across the stack: `@google/genai` 3, React 19.3, Vite 8, Express 5, Tailwind CSS 4, Vitest 5, Node 24, and the native TypeScript 7 compiler (with the official TypeScript 6 compiler API bridge for ESLint).
+- Updated vulnerable transitive dependencies via targeted overrides.
+- Updated landing page highlights and FAQ to feature Instant Voice Replication and refreshed the Service Worker cache.
+
+### Fixed
+- Eliminated Two-Way cross-session lockouts and transition blips caused by idle ~5 RMS comfort noise and unconfirmed spikes on `echoTargetLanguage: false` streams.
+- Player resampling no longer drops the final sample of each PCM packet or loses downsampling phase.
+- Latency estimation ignores silent input frames and does not discard responses outside the previous 50–5000 ms display window.
+- Production server shares development's security headers, compression, body limits, and safe error handling; shipped inline landing scripts receive exact CSP hashes.
+- Build configuration no longer substitutes server API keys into frontend code.
+- Type and lint checks preserve tool failures instead of passing when an error does not match a text filter.
+
+---
+
 ## [7.0.0] — 2026-03-30
 
 ### Changed

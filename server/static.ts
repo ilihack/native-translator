@@ -7,14 +7,17 @@
 import express, { type Express } from "express";
 import fs from "fs";
 import path from "path";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 export function serveStatic(app: Express) {
+  const moduleDir = typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
   // In production bundle (dist/index.cjs), static files are in dist/ folder
   // Try multiple locations to find the build output
   const possiblePaths = [
     path.resolve(process.cwd(), "dist"),  // Running from project root
-    __dirname,  // Running from within dist folder
-    path.resolve(__dirname, ".."),  // One level up from dist
+    moduleDir,  // Running from within dist folder
+    path.resolve(moduleDir, ".."),  // One level up from dist
   ];
 
   let distPath: string | null = null;
@@ -30,6 +33,18 @@ export function serveStatic(app: Express) {
       `Could not find build directory with index.html. Checked: ${possiblePaths.join(", ")}`,
     );
   }
+
+  // Allow only the exact inline scripts shipped with the build (consent redirect,
+  // structured data). Do not weaken production CSP with unsafe-inline.
+  const inlineScriptHashes = new Set<string>();
+  for (const htmlName of ['index.html', 'app.html']) {
+    const html = fs.readFileSync(path.join(distPath, htmlName), 'utf8');
+    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      if (/\bsrc\s*=/i.test(match[1]) || !match[2].trim()) continue;
+      inlineScriptHashes.add(`'sha256-${createHash('sha256').update(match[2]).digest('base64')}'`);
+    }
+  }
+  app.set('inlineScriptHashes', [...inlineScriptHashes]);
 
   // Service Worker must never be long-cached by the browser — browsers already
   // limit SW cache to 24 h by default, but `no-cache` ensures they always
@@ -55,7 +70,7 @@ export function serveStatic(app: Express) {
   });
 
   // fall through to index.html (landing page) for all other routes
-  app.use("*", (_req, res) => {
+  app.use((_req, res) => {
     res.sendFile(path.resolve(distPath!, "index.html"));
   });
 }

@@ -25,7 +25,7 @@ No account. No download. No backend AI. Runs entirely in your browser. Bring you
 ---
 
 [![License: MIT + Attribution](https://img.shields.io/badge/license-MIT%20%2B%20Attribution-blue.svg)](LICENSE)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7-blue)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-19-61dafb)](https://react.dev/)
 [![PWA](https://img.shields.io/badge/PWA-ready-brightgreen)](https://web.dev/progressive-web-apps/)
 
@@ -79,8 +79,8 @@ Browser (React PWA)
 │
 ├── AudioWorklet (recorder)   ← getUserMedia → 48kHz → resample → 16kHz PCM
 │
-├── WebSocket ──────────────────────────────────────────────────────────────→ Google Gemini Live API
-│                                                                             (gemini-3.1-flash-live-preview)
+├── WebSocket ──────────────────────────────────────────────────────────────→ Google Gemini Live API (v1beta)
+│                                                                             (gemini-4-live-translate)
 ├── WebSocket ←──────────────────────────────────────────────────────────────
 │
 └── AudioWorklet (player)     ← 24kHz PCM → soft-clip WaveShaper → AudioContext
@@ -96,7 +96,7 @@ Browser (React PWA)
 
 ### Prerequisites
 
-- Node.js 20+
+- Node.js 24+
 - A free [Google AI Studio API key](https://aistudio.google.com/app/apikey)
 
 ### Install & Run
@@ -122,16 +122,17 @@ The `dist/` folder contains the complete static build + Express server entry poi
 
 ## Configuration
 
-All settings are stored in `localStorage` under the key `gemini_interpreter_config_v5`.
+All settings are stored locally in `localStorage` under the key `gemini_interpreter_config_v6`.
 
 | Setting | Default | Description |
 |---|---|---|
-| Temperature | 0.7 | AI creativity (0 = precise, 2 = creative) |
-| Prefix Padding | 50 ms | VAD delay before speech start |
-| Silence Duration | 300 ms | VAD silence to end a turn |
-| Output Gain | 1.0 | Playback volume multiplier |
-| Context Window Trigger | 0 | Token threshold for context compression (0 = off) |
-| Audio Chunk Size | 20 ms | PCM chunk duration sent to API |
+| Model | `gemini-4-live-translate` | Gemini 4 Live Translate model ID (`v1beta`) |
+| Translation Mode | Two-Way (`A ↔ B`) | Two parallel streams (hands-free) or One-Way (`→ Target`) with 1-tap swap |
+| Voice | Instant Voice Replication | Matches speaker tone & cadence, or choose an HD preset voice |
+| Input Buffer Size | 4800 samples (100 ms) | PCM frame duration sent to Gemini at 48 kHz |
+| Output Gain | 2.5 (125%) | Playback volume multiplier |
+| Soft Clipping | 1.5 | WaveShaper saturation drive to prevent digital clipping |
+| System Instruction / Glossary | *(empty)* | Optional terminology/glossary overrides sent via `systemInstruction` |
 
 ---
 
@@ -161,9 +162,11 @@ client/
     │   ├── useLiveSession.ts         # Core WebSocket + audio pipeline
     │   └── useSessionMachine.ts      # FSM: IDLE/CONNECTING/LISTENING/SPEAKING/ERROR
     └── utils/
+        ├── dualSessionRouter.ts      # Two-Way RMS gating & speaker ownership router
+        ├── liveConfig.ts             # Gemini 4 Live Translate setup config builder
         ├── logger.ts                 # Debug logger with localStorage persistence
-        ├── promptBuilder.ts          # System instruction builder + sanitizer
-        ├── storageConfig.ts          # localStorage config schema + validation
+        ├── promptBuilder.ts          # Glossary instruction builder + sanitizer
+        ├── storageConfig.ts          # localStorage config schema, allowlist & migration
         └── scriptDetection.ts        # Script-based language detection
 
 server/

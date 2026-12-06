@@ -1,8 +1,8 @@
 /**
  * Audio utility functions for PCM encoding/decoding: base64-to-Int16 decode,
- * Int16-to-Blob conversion, peak level measurement, and signal tone generation.
+ * Int16-to-Blob conversion, peak/RMS level measurement, and signal tone generation.
  * Uses pooled buffers to minimize GC pressure during real-time streaming.
- * @exports decode, createBlobFromInt16, calculatePeakFromInt16, playSignalTone
+ * @exports decode, encode, createBlob, createBlobFromInt16, calculatePeakFromInt16, calculateRmsFromPcmBytes, playSignalTone
  */
 import { logger } from './logger';
 
@@ -116,6 +116,19 @@ export function calculatePeakFromInt16(int16Data: Int16Array, length: number): {
   }
   const peak = maxAbs / 32767;
   return { peak, clipping: maxAbs >= 32767 };
+}
+
+// Calculate Int16 RMS amplitude from little-endian PCM bytes (used to gate idle comfort noise)
+export function calculateRmsFromPcmBytes(pcmData: Uint8Array): number {
+  const sampleCount = Math.floor(pcmData.byteLength / 2);
+  if (sampleCount === 0) return 0;
+  const view = new DataView(pcmData.buffer, pcmData.byteOffset, sampleCount * 2);
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = view.getInt16(i * 2, true);
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
 }
 
 // outputNode — optional insertion point in the audio graph (e.g. the session's

@@ -8,13 +8,15 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { type Session, type LiveServerMessage, type LiveServerContent } from '@google/genai';
 import { ConnectionStatus, SessionState } from '../types';
-import { decode, createBlobFromInt16, calculatePeakFromInt16, playSignalTone } from '../utils/audio';
-import { WORKLET_CODE, PCM_PLAYER_WORKLET_CODE, MAX_SESSION_DURATION, BACKGROUND_TIMEOUT, AUDIO_CONFIG, GEMINI_DEFAULTS, SUPPORTED_LANGUAGES, buildSystemInstruction, DEFAULT_PROMPT_TEMPLATE, DEFAULT_TARGET_LANG, detectLanguageByScript, languagesShareScript, detectBrowserLanguage, Language, getRandomPersonality, PersonalityType } from '../constants';
+import { decode, createBlobFromInt16, calculatePeakFromInt16, calculateRmsFromPcmBytes, playSignalTone } from '../utils/audio';
+import { WORKLET_CODE, PCM_PLAYER_WORKLET_CODE, MAX_SESSION_DURATION, BACKGROUND_TIMEOUT, AUDIO_CONFIG, GEMINI_DEFAULTS, SUPPORTED_LANGUAGES, DEFAULT_VOICE, buildLiveTranslateInstruction, DEFAULT_TARGET_LANG, getTranslateLanguageCode, matchesLanguageCode, detectLanguageByScript, detectBrowserLanguage, Language } from '../constants';
 import { useSessionMachine } from './useSessionMachine';
 import { useReconnection } from './useReconnection';
 import { useAudioLevelMeter } from './useAudioLevelMeter';
 import { logger } from '../utils/logger';
 import { sanitizeStorageConfig } from '../utils/storageConfig';
+import { buildLiveConfig } from '../utils/liveConfig';
+import { DualSessionRouter } from '../utils/dualSessionRouter';
 
 declare global {
   interface Window {
@@ -23,7 +25,7 @@ declare global {
   }
 }
 
-export type FunnyMode = 'off' | 'random' | 'Dramatic' | 'Clickbait' | 'Opposite' | 'Rambling' | 'Professor';
+export type TranslationMode = 'two-way' | 'one-way';
 
 /** Extends SDK type to include undocumented `.error` fields the Gemini Live server may return. */
 type LiveServerMessageWithError = LiveServerMessage & {
@@ -40,23 +42,16 @@ export interface AudioConfig {
   showDebugInfo: boolean;
   userApiKey: string;
   modelName: string;
-  vadPrefixPaddingMs: number;
-  vadSilenceDurationMs: number;
-  vadStartSensitivity: 'low' | 'high'; // VAD start of speech sensitivity
-  temperature: number;
   audioTestMode: boolean;
-  inputBufferSize: number; // Audio input buffer size in samples (default 960 = 20ms at 48kHz)
-  triggerTokens: number; // Context window compression trigger threshold (default 30000)
-  funnyMode: FunnyMode; // Personality mode for fun translations
+  inputBufferSize: number; // Audio input buffer size in samples at 48kHz (default 4800 = 100ms for Gemini 4 Live Translate)
+  translationMode: TranslationMode; // Two-way dual-session (A<->B) or one-way continuous stream (Any->Target)
+  echoTargetLanguage: boolean; // One-way Live Translate: echo speech already in target language
 }
 
 export const STORAGE_KEY = 'gemini_interpreter_config_v6';
 const PREV_STORAGE_KEY = 'gemini_interpreter_config_v5';
 
 // ─── Audio timing constants ────────────────────────────────────────────────────
-/** Debounce delay (ms) after last inputText before treating silence as user-speech start.
- *  Protects against late audio packets being echoed during user speech. */
-const INPUT_SILENCE_DELAY_MS = 150;
 /** Duration (s) of the audio self-test recording captured before playback. */
 const AUDIO_TEST_DURATION_SEC = 5;
 /** Total samples captured during the audio self-test (16 kHz × 5 s = 80 000). */
@@ -74,7 +69,7 @@ const AUDIO_TEST_BUFFER_SIZE = AUDIO_CONFIG.INPUT_SAMPLE_RATE * AUDIO_TEST_DURAT
 // @param samples  Number of curve points (resolution).
 // @param drive    Saturation steepness — higher = harder knee (1.0 = gentle).
 // @param gain     Target loudness multiplier baked into the curve (e.g. 2.5).
-const createSoftClipCurve = (samples: number = 8192, drive: number = 1.5, gain: number = 1.0): Float32Array => {
+const createSoftClipCurve = (samples: number = 8192, drive: number = 1.5, gain: number = 1.0): Float32Array<ArrayBuffer> => {
   const curve = new Float32Array(samples);
   const normalizer = Math.tanh(gain * drive); // normalise so output peaks at 1.0
   for (let i = 0; i < samples; i++) {
@@ -174,49 +169,18 @@ export const useLiveSession = () => {
       return saved ? JSON.parse(saved).customPrompt || '' : '';
     } catch (e) { logger.general.debug('Failed to load customPrompt from storage', e); return ''; }
   });
-  
-  // Session personality: calculated once per session start for 'random' mode
-  const [sessionPersonality, setSessionPersonality] = useState<PersonalityType | null>(null);
-  
-  // Refresh session personality when funnyMode changes or on new session
-  const refreshSessionPersonality = useCallback((funnyMode: FunnyMode) => {
-    if (funnyMode === 'off') {
-      setSessionPersonality(null);
-    } else if (funnyMode === 'random') {
-      setSessionPersonality(getRandomPersonality());
-    } else {
-      setSessionPersonality(funnyMode as PersonalityType);
-    }
-  }, []);
-  
-  // Build final system instruction with placeholders replaced
-  // Supported: {source}, {target}, {source_code}, {target_code}, {source_english}, {target_english}
-  const systemInstruction = buildSystemInstruction(
-    sourceLang, 
-    targetLang, 
-    customPrompt.trim() || undefined,
-    sessionPersonality
-  );
 
-  // Sync ref for immediate use in session start
-  const systemInstructionRef = useRef(systemInstruction);
+  const customPromptRef = useRef(customPrompt);
   useEffect(() => {
-    systemInstructionRef.current = systemInstruction;
-  }, [systemInstruction]);
-  
+    customPromptRef.current = customPrompt;
+  }, [customPrompt]);
+
   const sourceLangRef = useRef<Language>(sourceLang);
   const targetLangRef = useRef<Language>(targetLang);
-  // Track last displayed content type for same-script pairs (mirror mode)
-  const mirrorLastTypeRef = useRef<'input' | 'output' | null>(null);
-  // Cache same-script check (computed once per language pair)
-  const sameScriptCacheRef = useRef<boolean>(languagesShareScript(sourceLang, targetLang));
-  
+
   useEffect(() => {
     sourceLangRef.current = sourceLang;
     targetLangRef.current = targetLang;
-    // Reset mirror state and recompute script cache when languages change
-    mirrorLastTypeRef.current = null;
-    sameScriptCacheRef.current = languagesShareScript(sourceLang, targetLang);
   }, [sourceLang, targetLang]);
 
   const [config, setConfig] = useState<AudioConfig>(() => {
@@ -225,34 +189,22 @@ export const useLiveSession = () => {
       if (saved) {
          const raw = JSON.parse(saved).config;
          // sanitizeStorageConfig strips every key not in AUDIO_CONFIG_KEYS before spreading,
-         // preventing unknown keys (including legacy fields such as proactiveMode and any
-         // attacker-injected property names) from reaching the session config.
-         const loaded: AudioConfig = { 
+         // preventing obsolete 3.x fields or attacker-injected keys from reaching session config.
+         const loaded: AudioConfig = {
            noiseSuppression: false,
            autoGainControl: false,
            outputGain: 2.5,
            softClipDrive: 1.5,
-           voiceName: 'Aoede',
+           voiceName: DEFAULT_VOICE,
            showDebugInfo: false,
            userApiKey: '',
-           modelName: 'gemini-3.1-flash-live-preview',
-           vadPrefixPaddingMs: 50,
-           vadSilenceDurationMs: 300,
-           vadStartSensitivity: 'low' as const,
-           temperature: 0.7,
+           modelName: GEMINI_DEFAULTS.MODEL,
            audioTestMode: false,
-           inputBufferSize: 960,
-           triggerTokens: 0,
-           funnyMode: 'off' as const,
-           ...sanitizeStorageConfig(raw || {}) 
+           inputBufferSize: AUDIO_CONFIG.TRANSLATE_INPUT_BUFFER_SIZE,
+           translationMode: 'two-way' as const,
+           echoTargetLanguage: false,
+           ...sanitizeStorageConfig(raw || {})
          };
-         // ── One-time migration: 3000 was the old bad default — it fired every ~2 min
-         // which caused audible mid-sentence stops (server pauses model while pruning).
-         // Reset to 0 (disabled); users can enable manually if needed.
-         if (loaded.triggerTokens === 3000 || loaded.triggerTokens === 25000) {
-           loaded.triggerTokens = 0;
-           logger.general.info('Migrated triggerTokens to 0 (disabled compression)');
-         }
          return loaded;
       }
     } catch (e) { logger.general.debug('Failed to load config from storage', e); }
@@ -267,18 +219,14 @@ export const useLiveSession = () => {
       autoGainControl: false,
       outputGain: 2.5,
       softClipDrive: 1.5,
-      voiceName: 'Aoede',
+      voiceName: DEFAULT_VOICE,
       showDebugInfo: false,
       userApiKey: rescuedApiKey,
-      modelName: 'gemini-3.1-flash-live-preview',
-      vadPrefixPaddingMs: 50,
-      vadSilenceDurationMs: 300,
-      vadStartSensitivity: 'low' as const,
-      temperature: 0.7,
+      modelName: GEMINI_DEFAULTS.MODEL,
       audioTestMode: false,
-      inputBufferSize: 960,
-      triggerTokens: 0,
-      funnyMode: 'off' as const,
+      inputBufferSize: AUDIO_CONFIG.TRANSLATE_INPUT_BUFFER_SIZE,
+      translationMode: 'two-way' as const,
+      echoTargetLanguage: false,
     };
   });
 
@@ -287,11 +235,6 @@ export const useLiveSession = () => {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({ config, sourceLangCode, targetLangCode, customPrompt }));
     } catch (e) { logger.general.warn("Failed to save config", e); }
   }, [config, sourceLangCode, targetLangCode, customPrompt]);
-
-  // Update session personality when funnyMode changes
-  useEffect(() => {
-    refreshSessionPersonality(config.funnyMode);
-  }, [config.funnyMode, refreshSessionPersonality]);
 
   const configRef = useRef<AudioConfig>(config);
   const inputAudioContextRef = useRef<AudioContext | null>(null);
@@ -307,6 +250,12 @@ export const useLiveSession = () => {
   const inputAnalyserRef = useRef<AnalyserNode | null>(null);
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const activeSessionRef = useRef<Session | null>(null);
+  /** Secondary WebSocket session (target -> source) used in Two-Way gemini-4-live-translate mode. */
+  const secondarySessionRef = useRef<Session | null>(null);
+  /** Coordinates RMS speech gating and speaker ownership across the two parallel streams in Two-Way mode. */
+  const dualRouterRef = useRef<DualSessionRouter>(new DualSessionRouter());
+  /** Tracks last speech-energy chunk timestamp in One-Way mode to preserve trailing consonant hangover. */
+  const lastPrimarySpeechAtRef = useRef<number>(0);
   const lastAudioSendTimeRef = useRef<number>(0);
   const lastRecorderIntervalRef = useRef<number>(0);
   const awaitingFirstResponseRef = useRef<boolean>(false);
@@ -315,16 +264,6 @@ export const useLiveSession = () => {
   const shouldClearOnNextRef = useRef<boolean>(true);
   const lastLatencyUpdateRef = useRef<number>(0);
   const isPlayingAudioRef = useRef<boolean>(false);
-  /** Three turn-lifecycle flags grouped in one ref to reduce per-turn reset boilerplate.
-   *  turnCompleted     — set true on turnComplete server event, cleared when reset conditions met.
-   *  audioEndedAfterTurn — true when player fires 'ended' after turnComplete (incl. 400ms tail).
-   *  speakingTurnEnded — true when SPEAKING turn is fully over; gates audio-drop logic. */
-  const turnStateRef = useRef({ turnCompleted: false, audioEndedAfterTurn: false, speakingTurnEnded: false });
-  const turnResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // Timer for input silence detection
-  const hadInputRef = useRef<boolean>(false); // True when valid inputText appeared after audio ended (not echo)
-  // inputSilenceElapsedRef: True when 150ms passed since last inputText
-  // The 150ms delay protects against late audio packets being played during user speech
-  const inputSilenceElapsedRef = useRef<boolean>(false);
   const sessionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const workletUrlRef = useRef<string | null>(null);
   const pcmPlayerUrlRef = useRef<string | null>(null);
@@ -732,11 +671,17 @@ export const useLiveSession = () => {
         tempMuteCountRef.current = 0; // Reset temporary mute counter
         isInputMutedRef.current = micPersistentMutedRef.current; // Restore to persistent state
         
-        // Close session and audio nodes
+        // Close primary and optional secondary sessions and audio nodes
         if (activeSessionRef.current) {
           try { activeSessionRef.current.close(); } catch(e) { logger.transport.debug('Failed to close session', e); }
           activeSessionRef.current = null;
         }
+        if (secondarySessionRef.current) {
+          try { secondarySessionRef.current.close(); } catch(e) { logger.transport.debug('Failed to close secondary session', e); }
+          secondarySessionRef.current = null;
+        }
+        dualRouterRef.current.reset();
+        lastPrimarySpeechAtRef.current = 0;
         if (workletNodeRef.current) {
           try {
             // Terminate BEFORE nulling onmessage: the message goes TO the worklet thread,
@@ -804,16 +749,6 @@ export const useLiveSession = () => {
         softClipNodeRef.current = null;
         isPlayingAudioRef.current = false;
         shouldClearOnNextRef.current = true;
-        turnStateRef.current.turnCompleted = false;
-        turnStateRef.current.audioEndedAfterTurn = false;
-        turnStateRef.current.speakingTurnEnded = false;
-        hadInputRef.current = false;
-        inputSilenceElapsedRef.current = false;
-        logger.audio.info('Turn state RESET by cleanupSession — all flags cleared');
-        if (turnResetTimerRef.current) {
-          clearTimeout(turnResetTimerRef.current);
-          turnResetTimerRef.current = null;
-        }
         lastAudioSendTimeRef.current = 0;
         awaitingFirstResponseRef.current = false;
         lastPcmChunkTimeRef.current = 0;
@@ -876,20 +811,7 @@ export const useLiveSession = () => {
     // Mark pending IMMEDIATELY after guard to prevent race conditions
     // This must happen synchronously before any async operations
     pendingOperationRef.current = true;
-    
-    // ─── Diagnose: snapshot of turn state at session start ─────────────────────
-    // All flags should be false here (reset by cleanupSession or initial values).
-    // If speakingTurnEnded=true here, it survived from the previous session and
-    // will cause the FIRST audio chunk of the new session to be silently dropped.
-    logger.session.info('startSession() — turn state snapshot at entry', {
-      turnCompleted: turnStateRef.current.turnCompleted,
-      speakingTurnEnded: turnStateRef.current.speakingTurnEnded,
-      audioEndedAfterTurn: turnStateRef.current.audioEndedAfterTurn,
-      hadInput: hadInputRef.current,
-      isPlaying: isPlayingAudioRef.current,
-    });
-    // ────────────────────────────────────────────────────────────────────────────
-    
+
     // Capture abort token at start - if it changes during async ops, we abort
     const startAbortToken = sessionAbortTokenRef.current;
     const checkAbort = () => sessionAbortTokenRef.current !== startAbortToken || document.hidden;
@@ -931,29 +853,15 @@ export const useLiveSession = () => {
     logger.logConnectionQuality({});
     logger.logMemory();
     
-    // For 'random' mode, re-roll personality on each new session start
-    // We need to compute this synchronously so the new prompt is used immediately
-    let currentPersonality = sessionPersonality;
-    if (configRef.current.funnyMode === 'random') {
-      currentPersonality = getRandomPersonality();
-      setSessionPersonality(currentPersonality);
-      // Rebuild system instruction with the new personality
-      systemInstructionRef.current = buildSystemInstruction(
-        sourceLangRef.current,
-        targetLangRef.current,
-        customPrompt.trim() || undefined,
-        currentPersonality
-      );
-      logger.session.info('Random personality selected', { personality: currentPersonality });
-    }
-    
-    // Note: systemInstructionRef.current is already set by the useEffect that syncs it
-    // with the computed systemInstruction (which uses customPrompt || DEFAULT_PROMPT_TEMPLATE)
-    // For non-random modes, we keep the existing value
-    logger.session.debug('Using system instruction', { 
-      instruction: systemInstructionRef.current ? systemInstructionRef.current.substring(0, 100) + '...' : '(none)',
-      isCustom: customPrompt ? !!customPrompt.trim() : false,
-      personality: currentPersonality
+    const isDualSession = configRef.current.translationMode === 'two-way';
+    const isFullDuplexOneWay = configRef.current.translationMode === 'one-way';
+    dualRouterRef.current.reset();
+    lastPrimarySpeechAtRef.current = 0;
+
+    logger.session.debug('Using Gemini 4 Live Translate', {
+      model: configRef.current.modelName,
+      translationMode: configRef.current.translationMode,
+      hasCustomContext: Boolean(customPromptRef.current.trim()),
     });
     const timing = logger.timing('session', 'Session start');
     
@@ -1178,10 +1086,12 @@ export const useLiveSession = () => {
           { name: 'NetworkError' }
         )), 15_000)
       );
-      const { GoogleGenAI, Modality, StartSensitivity, EndSensitivity, ActivityHandling, ThinkingLevel } =
+      const { GoogleGenAI, Modality } =
         await Promise.race([import('@google/genai'), sdkImportTimeout]);
+      // Explicitly target v1beta: @google/genai v3+ defaults to v1, where Live API endpoints return 404.
       const ai = new GoogleGenAI({
         apiKey,
+        httpOptions: { apiVersion: GEMINI_DEFAULTS.API_VERSION },
       });
 
       logger.mark('parallel_setup_start');
@@ -1193,7 +1103,9 @@ export const useLiveSession = () => {
           try {
             const getUserMediaCall = navigator.mediaDevices.getUserMedia({ 
               audio: { 
-                  echoCancellation: false,
+                  // Enable hardware AEC in One-Way continuous streaming so the speaker can keep
+                  // talking while translated audio plays; keep disabled in half-duplex modes.
+                  echoCancellation: isFullDuplexOneWay,
                   noiseSuppression: configRef.current.noiseSuppression,
                   autoGainControl: configRef.current.autoGainControl,
                   channelCount: 1
@@ -1318,205 +1230,128 @@ export const useLiveSession = () => {
         pcmPlayerUrlRef.current ? safeAddModule(outputCtx, pcmPlayerUrlRef.current) : Promise.resolve()
       ]);
 
-      const connectSessionPromise = ai.live.connect({
-        model: configRef.current.modelName,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MINIMAL,
-          },
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: configRef.current.voiceName } } },
-          systemInstruction: systemInstructionRef.current,
-          inputAudioTranscription: {}, 
-          outputAudioTranscription: {},
-          // Always send a finite number in [0, 2] — parseFloat in the settings UI
-          // accepts "0,3"/"0.3" but could theoretically produce NaN on edge paths.
-          temperature: (() => {
-            const raw = configRef.current.funnyMode !== 'off'
-              ? GEMINI_DEFAULTS.FUNNY_MODE_TEMPERATURE
-              : configRef.current.temperature;
-            const t = typeof raw === 'number' && Number.isFinite(raw) ? raw : 0.3;
-            return Math.min(2, Math.max(0, t));
-          })(),
-          topP: GEMINI_DEFAULTS.TOP_P,
-          topK: GEMINI_DEFAULTS.TOP_K,
-          // triggerTokens=0 means compression is disabled — don't send the field.
-          // triggerTokens>=1: targetTokens = max(1, floor(trigger/2)) — prevents
-          // sending targetTokens:"0" which is rejected by the API and closes the WebSocket.
-          ...(configRef.current.triggerTokens > 0 && {
-            contextWindowCompression: {
-              triggerTokens: String(configRef.current.triggerTokens),
-              slidingWindow: {
-                targetTokens: String(Math.max(1, Math.floor(configRef.current.triggerTokens / 2))),
-              },
-            },
-          }),
-          realtimeInputConfig: (() => {
-            const vadConfig = {
-              disabled: false,
-              startOfSpeechSensitivity: configRef.current.vadStartSensitivity === 'high'
-                ? StartSensitivity.START_SENSITIVITY_HIGH
-                : StartSensitivity.START_SENSITIVITY_LOW,
-              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-              prefixPaddingMs: configRef.current.vadPrefixPaddingMs,
-              silenceDurationMs: configRef.current.vadSilenceDurationMs,
-            };
-            logger.session.info('VAD config being sent to API', {
-              startSensitivity: configRef.current.vadStartSensitivity,
-              prefixPaddingMs: vadConfig.prefixPaddingMs,
-              silenceDurationMs: vadConfig.silenceDurationMs,
-              endSensitivity: 'high (fixed)',
+      type SessionRole = 'primary' | 'toTarget' | 'toSource';
+      const sdkEnums = { Modality };
+      const validatedRoles = new Set<SessionRole>();
+      const requiredValidations = isDualSession ? 2 : 1;
+
+      const ensureConnectionHealthMonitoring = () => {
+        if (connectionHealthIntervalRef.current) return;
+        // Start connection health monitoring (log only every 30s to reduce spam)
+        let lastStaleLogTime = 0;
+        // Tracks cumulative ms the output AudioContext has been suspended while playback
+        // is active. Resets when the context resumes or playback ends naturally.
+        let outputSuspendedWhilePlayingMs = 0;
+        connectionHealthIntervalRef.current = setInterval(() => {
+          if (!isConnectedRef.current) return;
+          const now = Date.now();
+          const timeSinceLastMessage = now - lastMessageTimeRef.current;
+          if (timeSinceLastMessage > CONNECTION_HEALTH_TIMEOUT) {
+            // Only log every 30 seconds to avoid log spam during silence
+            if (now - lastStaleLogTime >= 30000) {
+              logger.transport.warn('Connection appears stale', { timeSinceLastMessage });
+              lastStaleLogTime = now;
+            }
+          } else {
+            // Reset log timer when connection is active
+            lastStaleLogTime = 0;
+          }
+          
+          // Android/iOS: AudioContext can be suspended by OS mid-play (phone call,
+          // notification, Bluetooth handoff, power management). When suspended,
+          // currentTime stops — the player worklet's timers freeze. Detect and recover fast.
+          if (isPlayingAudioRef.current && !isPausedForBackgroundRef.current) {
+            const outState = outputAudioContextRef.current?.state;
+            if (outState === 'suspended') {
+              outputSuspendedWhilePlayingMs += 2000;
+              logger.audio.warn('Output AudioContext suspended mid-play', { 
+                durationMs: outputSuspendedWhilePlayingMs, outState 
+              });
+              // Try to resume — if the OS allows it, audio will continue normally
+              outputAudioContextRef.current?.resume().catch(e => 
+                logger.audio.debug('Health-interval output resume failed', e)
+              );
+              if (outputSuspendedWhilePlayingMs >= 5000) {
+                // 5 s with no recovery: treat as audio ended so the session can
+                // advance to LISTENING and the user can speak again.
+                outputSuspendedWhilePlayingMs = 0;
+                logger.audio.warn('Output AudioContext suspended 5s during playback — forcing audio-ended recovery');
+                isPlayingAudioRef.current = false;
+                dualRouterRef.current.onPlaybackEnded();
+                if (speakingWatchdogRef.current) {
+                  clearTimeout(speakingWatchdogRef.current);
+                  speakingWatchdogRef.current = null;
+                }
+                send({ type: 'MODEL_AUDIO_ENDED' });
+                send({ type: 'CONNECTION_QUALITY_RECOVERED' });
+              }
+            } else {
+              // Context is running — reset suspension counter
+              outputSuspendedWhilePlayingMs = 0;
+            }
+          } else {
+            outputSuspendedWhilePlayingMs = 0;
+          }
+
+          // "Model stuck generating silence" guard: detect 3+ real-time seconds in SPEAKING
+          // state without a single non-zero audio byte.
+          const SILENCE_HANG_MS = 3_000;
+          if (
+            isPlayingAudioRef.current &&
+            !turnHadRealAudioRef.current &&
+            turnSpeakingStartRef.current > 0 &&
+            now - turnSpeakingStartRef.current > SILENCE_HANG_MS
+          ) {
+            logger.audio.warn('Model generating only silence — no real PCM audio in 3s, forcing reconnect', {
+              silenceDurationMs: now - turnSpeakingStartRef.current,
             });
-            return {
-              automaticActivityDetection: vadConfig,
-              activityHandling: ActivityHandling.NO_INTERRUPTION,
-            };
-          })(),
-        },
-        callbacks: {
+            turnHadRealAudioRef.current = true; // Prevent re-entry
+            isPlayingAudioRef.current = false;
+            dualRouterRef.current.onPlaybackEnded();
+            if (speakingWatchdogRef.current) {
+              clearTimeout(speakingWatchdogRef.current);
+              speakingWatchdogRef.current = null;
+            }
+            const attempt = reconnectAttemptRef.current;
+            if (attempt < MAX_RECONNECT_ATTEMPTS) {
+              reconnectAttemptRef.current++;
+              const delay = RECONNECT_DELAY_BASE * Math.pow(2, attempt);
+              send({ type: 'NETWORK_ERROR', error: `Reconnecting… (${reconnectAttemptRef.current}/${MAX_RECONNECT_ATTEMPTS})` });
+              scheduleRetry(delay, 'silence-watchdog');
+              selfInitiatedCloseRef.current = true;
+              cleanupSession(false, true);
+            } else {
+              send({ type: 'NETWORK_ERROR', error: 'Connection lost. Please restart.' });
+              shouldAutoReconnectRef.current = false;
+            }
+          }
+        }, 2000); // Check every 2s
+      };
+
+      const createSessionCallbacks = (role: SessionRole) => ({
             onopen: () => { 
-                logger.mark('websocket_connected');
-                logger.transport.info('WebSocket connected, waiting for model validation...');
-                timing.end();
+                logger.mark(`websocket_connected_${role}`);
+                logger.transport.info('WebSocket connected, waiting for model validation...', { role, isDualSession });
+                if (role !== 'toSource') timing.end();
                 lastMessageTimeRef.current = Date.now();
                 
                 // Reset reconnect counter on successful connection
                 reconnectAttemptRef.current = 0;
                 shouldAutoReconnectRef.current = true;
                 
-                // Start connection health monitoring (log only every 30s to reduce spam)
-                let lastStaleLogTime = 0;
-                // Tracks cumulative ms the output AudioContext has been suspended while playback
-                // is active. Resets when the context resumes or playback ends naturally.
-                let outputSuspendedWhilePlayingMs = 0;
-                connectionHealthIntervalRef.current = setInterval(() => {
-                  if (!isConnectedRef.current) return;
-                  const now = Date.now();
-                  const timeSinceLastMessage = now - lastMessageTimeRef.current;
-                  if (timeSinceLastMessage > CONNECTION_HEALTH_TIMEOUT) {
-                    // Only log every 30 seconds to avoid log spam during silence
-                    if (now - lastStaleLogTime >= 30000) {
-                      logger.transport.warn('Connection appears stale', { timeSinceLastMessage });
-                      lastStaleLogTime = now;
-                    }
-                  } else {
-                    // Reset log timer when connection is active
-                    lastStaleLogTime = 0;
-                  }
-                  
-                  // Android/iOS: AudioContext can be suspended by OS mid-play (phone call,
-                  // notification, Bluetooth handoff, power management). When suspended,
-                  // currentTime stops — the player worklet's 4s grace-period timer freezes
-                  // and never fires turnSignalMissing. Detect it here and recover fast.
-                  if (isPlayingAudioRef.current && !isPausedForBackgroundRef.current) {
-                    const outState = outputAudioContextRef.current?.state;
-                    if (outState === 'suspended') { // 'interrupted' (iOS) also maps to 'suspended' in the TS types
-                      outputSuspendedWhilePlayingMs += 2000;
-                      logger.audio.warn('Output AudioContext suspended mid-play', { 
-                        durationMs: outputSuspendedWhilePlayingMs, outState 
-                      });
-                      // Try to resume — if the OS allows it, audio will continue normally
-                      outputAudioContextRef.current?.resume().catch(e => 
-                        logger.audio.debug('Health-interval output resume failed', e)
-                      );
-                      if (outputSuspendedWhilePlayingMs >= 5000) {
-                        // 5 s with no recovery: treat as audio ended so the session can
-                        // advance to LISTENING and the user can speak again.
-                        outputSuspendedWhilePlayingMs = 0;
-                        logger.audio.warn('Output AudioContext suspended 5s during playback — forcing audio-ended recovery');
-                        isPlayingAudioRef.current = false;
-                        if (speakingWatchdogRef.current) {
-                          clearTimeout(speakingWatchdogRef.current);
-                          speakingWatchdogRef.current = null;
-                        }
-                        send({ type: 'MODEL_AUDIO_ENDED' });
-                        send({ type: 'CONNECTION_QUALITY_RECOVERED' });
-                      }
-                    } else {
-                      // Context is running — reset suspension counter
-                      outputSuspendedWhilePlayingMs = 0;
-                    }
-                  } else {
-                    outputSuspendedWhilePlayingMs = 0;
-                  }
-
-                  // "AI never started responding" guard: if the user stopped speaking
-                  // (wasStreamingAudio=false, lastAudioSendTime>0) but the AI has not
-                  // sent any audio back within 15 s, the session is stuck in LISTENING.
-                  // The WebSocket may still be alive (heartbeats), so the existing
-                  // connection-stale log is not enough — we need an active reconnect.
-                  const NO_RESPONSE_TIMEOUT_MS = 15_000;
-                  if (
-                    !wasStreamingAudioRef.current &&
-                    !isPlayingAudioRef.current &&
-                    lastAudioSendTimeRef.current > 0 &&
-                    now - lastAudioSendTimeRef.current > NO_RESPONSE_TIMEOUT_MS
-                  ) {
-                    logger.transport.warn('AI never started responding — stuck in LISTENING for 15s, forcing reconnect', {
-                      timeSinceLastSend: now - lastAudioSendTimeRef.current,
-                    });
-                    lastAudioSendTimeRef.current = 0; // Prevent re-entry
-                    const attempt = reconnectAttemptRef.current;
-                    if (attempt < MAX_RECONNECT_ATTEMPTS) {
-                      reconnectAttemptRef.current++;
-                      const delay = RECONNECT_DELAY_BASE * Math.pow(2, attempt);
-                      send({ type: 'NETWORK_ERROR', error: `Reconnecting… (${reconnectAttemptRef.current}/${MAX_RECONNECT_ATTEMPTS})` });
-                      scheduleRetry(delay, 'no-response-watchdog');
-                      selfInitiatedCloseRef.current = true;
-                      cleanupSession(false, true);
-                    } else {
-                      send({ type: 'NETWORK_ERROR', error: 'No response. Please restart.' });
-                      shouldAutoReconnectRef.current = false;
-                    }
-                  }
-
-                  // "Model stuck generating silence" guard: at very low temperatures the model
-                  // can emit only null PCM bytes (e.g. data:"AAA=") instead of real speech.
-                  // Chunks keep arriving so the SPEAKING watchdog never fires — but the user
-                  // hears nothing. Detect this by checking that 3+ real-time seconds have
-                  // elapsed in SPEAKING state without a single non-zero audio byte.
-                  const SILENCE_HANG_MS = 3_000;
-                  if (
-                    isPlayingAudioRef.current &&
-                    !turnHadRealAudioRef.current &&
-                    turnSpeakingStartRef.current > 0 &&
-                    now - turnSpeakingStartRef.current > SILENCE_HANG_MS
-                  ) {
-                    logger.audio.warn('Model generating only silence — no real PCM audio in 3s, forcing reconnect', {
-                      silenceDurationMs: now - turnSpeakingStartRef.current,
-                    });
-                    turnHadRealAudioRef.current = true; // Prevent re-entry
-                    isPlayingAudioRef.current = false;
-                    if (speakingWatchdogRef.current) {
-                      clearTimeout(speakingWatchdogRef.current);
-                      speakingWatchdogRef.current = null;
-                    }
-                    const attempt = reconnectAttemptRef.current;
-                    if (attempt < MAX_RECONNECT_ATTEMPTS) {
-                      reconnectAttemptRef.current++;
-                      const delay = RECONNECT_DELAY_BASE * Math.pow(2, attempt);
-                      send({ type: 'NETWORK_ERROR', error: `Reconnecting… (${reconnectAttemptRef.current}/${MAX_RECONNECT_ATTEMPTS})` });
-                      scheduleRetry(delay, 'silence-watchdog');
-                      selfInitiatedCloseRef.current = true;
-                      cleanupSession(false, true);
-                    } else {
-                      send({ type: 'NETWORK_ERROR', error: 'Connection lost. Please restart.' });
-                      shouldAutoReconnectRef.current = false;
-                    }
-                  }
-                }, 2000); // Check every 2s
+                ensureConnectionHealthMonitoring();
                 
                 // Wait for first valid message before START_SUCCEEDED to detect invalid API key/model.
-                // 8s gives enough headroom for slow mobile networks without masking real errors.
-                // Use sessionStateRef (not stale context.state closure) for the real-time state.
-                sessionValidationTimeoutRef.current = setTimeout(() => {
-                  if (!sessionValidatedRef.current && sessionStateRef.current === SessionState.CONNECTING) {
-                    logger.session.error('Session validation timeout - no response from model');
-                    send({ type: 'START_FAILED', error: 'No response from model. Please check the model name.' });
-                    cleanupSession(true, false);
-                    pendingOperationRef.current = false;
-                  }
-                }, 8000);
+                if (!sessionValidationTimeoutRef.current) {
+                  sessionValidationTimeoutRef.current = setTimeout(() => {
+                    if (!sessionValidatedRef.current && sessionStateRef.current === SessionState.CONNECTING) {
+                      logger.session.error('Session validation timeout - no response from model');
+                      send({ type: 'START_FAILED', error: 'No response from model. Please check the model name.' });
+                      cleanupSession(true, false);
+                      pendingOperationRef.current = false;
+                    }
+                  }, 8000);
+                }
             },
             onmessage: async (message: LiveServerMessage) => {
               try {
@@ -1526,7 +1361,7 @@ export const useLiveSession = () => {
 
                 // Raw API message logging — only in debug mode to avoid console spam in production
                 if (configRef.current.showDebugInfo) {
-                  logger.transport.debug('[LIVE API]', { raw: JSON.stringify(message).substring(0, 500) });
+                  logger.transport.debug('[LIVE API]', { role, raw: JSON.stringify(message).substring(0, 500) });
                 }
                 
                 // Validate session on first message from model
@@ -1534,7 +1369,7 @@ export const useLiveSession = () => {
                   // Check for error response
                   const errorMsg = msg.error?.message || msg.serverContent?.error?.message;
                   if (errorMsg) {
-                    logger.session.error('Model returned error', { error: errorMsg });
+                    logger.session.error('Model returned error', { role, error: errorMsg });
                     if (sessionValidationTimeoutRef.current) {
                       clearTimeout(sessionValidationTimeoutRef.current);
                       sessionValidationTimeoutRef.current = null;
@@ -1547,91 +1382,101 @@ export const useLiveSession = () => {
                     return;
                   }
                   
-                  // Any non-error message validates the session
-                  sessionValidatedRef.current = true;
-                  isStartingRef.current = false;
-                  if (sessionValidationTimeoutRef.current) {
-                    clearTimeout(sessionValidationTimeoutRef.current);
-                    sessionValidationTimeoutRef.current = null;
-                  }
-                  logger.session.info('Session validated - first message received');
-                  lastErrorTypeRef.current = null; // Clear any previous error type
+                  // Track validation per socket; in dual-session mode require both sockets
+                  validatedRoles.add(role);
+                  if (validatedRoles.size >= requiredValidations) {
+                    sessionValidatedRef.current = true;
+                    isStartingRef.current = false;
+                    if (sessionValidationTimeoutRef.current) {
+                      clearTimeout(sessionValidationTimeoutRef.current);
+                      sessionValidationTimeoutRef.current = null;
+                    }
+                    logger.session.info('Session validated - first message received', {
+                      role,
+                      translationMode: configRef.current.translationMode,
+                    });
+                    lastErrorTypeRef.current = null; // Clear any previous error type
 
-                  // Fix A: Resume AudioContexts immediately on validate so the recorder worklet
-                  // starts processing audio right away — this makes the VU meter respond without
-                  // waiting for the 3-second periodic resume interval.
-                  if (inputAudioContextRef.current?.state === 'suspended') {
-                    inputAudioContextRef.current.resume().catch(e =>
-                      logger.audio.debug('Failed to resume input ctx on validate', e)
-                    );
-                  }
-                  if (outputAudioContextRef.current?.state === 'suspended') {
-                    outputAudioContextRef.current.resume().catch(e =>
-                      logger.audio.debug('Failed to resume output ctx on validate', e)
-                    );
-                  }
+                    // Resume AudioContexts immediately on validate so the recorder worklet
+                    // starts processing audio right away.
+                    if (inputAudioContextRef.current?.state === 'suspended') {
+                      inputAudioContextRef.current.resume().catch(e =>
+                        logger.audio.debug('Failed to resume input ctx on validate', e)
+                      );
+                    }
+                    if (outputAudioContextRef.current?.state === 'suspended') {
+                      outputAudioContextRef.current.resume().catch(e =>
+                        logger.audio.debug('Failed to resume output ctx on validate', e)
+                      );
+                    }
 
-                  // Fix B: On the very first session (fresh launch after permission dialog),
-                  // suppress mic-to-server audio for 500ms so ambient tap/noise from granting
-                  // the permission dialog cannot trigger a spurious first AI response.
-                  if (!hasEverConnectedRef.current) {
-                    hasEverConnectedRef.current = true;
-                    startupQuietUntilRef.current = Date.now() + 500;
-                    logger.audio.debug('Startup quiet period active (500ms) — suppressing initial mic audio');
-                  }
+                    // On the very first session, suppress mic-to-server audio for 500ms so ambient
+                    // tap noise from granting the permission dialog cannot trigger a spurious response.
+                    if (!hasEverConnectedRef.current) {
+                      hasEverConnectedRef.current = true;
+                      startupQuietUntilRef.current = Date.now() + 500;
+                      logger.audio.debug('Startup quiet period active (500ms) — suppressing initial mic audio');
+                    }
 
-                  send({ type: 'START_SUCCEEDED' });
-                  pendingOperationRef.current = false;
+                    send({ type: 'START_SUCCEEDED' });
+                    pendingOperationRef.current = false;
+                  }
                 }
                 
                 // Check for API errors even after session validation (e.g. unsupported config fields)
                 const postValidationError = msg.error?.message || msg.serverContent?.error?.message;
                 if (postValidationError) {
-                  logger.session.error('API error after session start', { error: postValidationError });
+                  logger.session.error('API error after session start', { role, error: postValidationError });
                   send({ type: 'NETWORK_ERROR', error: postValidationError });
                   cleanupSession(true, false);
                   return;
                 }
 
-                // Gemini 3.1 can deliver multiple parts per event (audio + transcript in one message)
+                // Extract transcription metadata BEFORE gating audio chunks so DualSessionRouter
+                // knows the spoken input language and confirmed output text on the very first frame.
+                const nowMs = Date.now();
+                const inputTranscription = message.serverContent?.inputTranscription;
+                const outputTranscription = message.serverContent?.outputTranscription;
+                const inputTxt = inputTranscription?.text;
+                const outputTxt = outputTranscription?.text;
+
+                if (isDualSession && (role === 'toTarget' || role === 'toSource')) {
+                  dualRouterRef.current.noteInputLanguage(
+                    inputTranscription?.languageCode,
+                    sourceLangRef.current,
+                    targetLangRef.current,
+                    nowMs,
+                  );
+                  dualRouterRef.current.noteOutputText(role, outputTxt, nowMs);
+                }
+
+                // Multiple parts can arrive per event (audio + transcript in one message)
                 const parts = message.serverContent?.modelTurn?.parts ?? [];
                 const currentState = sessionStateRef.current;
                 const activeState = currentState === SessionState.LISTENING || currentState === SessionState.SPEAKING;
 
-                // ─── Diagnose: log whenever this message contains audio parts ──────────────
                 const audioParts = parts.filter(p => p?.inlineData?.data);
-                if (audioParts.length > 0) {
-                  logger.audio.info('Audio message arrived', {
+                if (audioParts.length > 0 && configRef.current.showDebugInfo) {
+                  logger.audio.debug('Audio message arrived', {
+                    role,
                     chunks: audioParts.length,
                     totalBytes: audioParts.reduce((s, p) => s + (p.inlineData?.data?.length ?? 0), 0),
-                    hasPlayer: !!pcmPlayerNodeRef.current,
                     activeState,
                     state: currentState,
                     outCtxState: outputAudioContextRef.current?.state,
-                    // Full turn-state snapshot — key for diagnosing dropped audio
-                    turnCompleted: turnStateRef.current.turnCompleted,
-                    speakingTurnEnded: turnStateRef.current.speakingTurnEnded,
-                    audioEndedAfterTurn: turnStateRef.current.audioEndedAfterTurn,
-                    hadInput: hadInputRef.current,
-                    inputSilenceElapsed: inputSilenceElapsedRef.current,
+                    speakerOwner: dualRouterRef.current.getOwner(),
                     isPlaying: isPlayingAudioRef.current,
-                    // Also report whether this message contains transcriptions (ordering matters!)
-                    hasInputTxt: !!message.serverContent?.inputTranscription?.text,
-                    hasOutputTxt: !!message.serverContent?.outputTranscription?.text,
-                    hasTurnComplete: !!message.serverContent?.turnComplete,
+                    hasInputTxt: !!inputTxt,
+                    hasOutputTxt: !!outputTxt,
                   });
                 }
-                // ─────────────────────────────────────────────────────────────────────────────
 
                 for (const part of parts) {
                   const base64Audio = part?.inlineData?.data;
                   if (!base64Audio) continue;
                   if (!pcmPlayerNodeRef.current) {
-                    // Player worklet not yet set up — audio is lost.
-                    // On first start this should not happen (pcmPlayerNodeRef is set before
-                    // the recorder worklet sends audio). On reconnect it can happen if the
-                    // model sends audio faster than the worklet reloads.
                     logger.audio.warn('Audio chunk DROPPED — player worklet not ready (pcmPlayerNodeRef is null)', {
+                      role,
                       size: base64Audio.length,
                       state: currentState,
                       outCtxState: outputAudioContextRef.current?.state,
@@ -1641,199 +1486,67 @@ export const useLiveSession = () => {
 
                   if (!activeState) {
                     logger.audio.warn('Audio chunk DROPPED — session not in active state', {
+                      role,
                       state: currentState,
                       size: base64Audio.length,
                     });
                     continue;
                   }
 
-                  // SPEAKING-Ende vereinfacht: Drop audio nur wenn Turn beendet UND Player fertig
-                  // speakingTurnEndedRef wird true wenn: turnComplete + Player 'ended' (mit 400ms Nachlauf)
-                  if (turnStateRef.current.speakingTurnEnded) {
-                    // ⚠ DIAGNOSE: This is the most common cause of "no audio playback".
-                    // If speakingTurnEnded is stuck true across turns, ALL audio is silently dropped.
-                    // The new-turn reset below (in the transcription block) fires AFTER this loop,
-                    // so audio in the same message as outputTxt is already dropped before reset.
-                    logger.audio.debug('Audio chunk DROPPED — speakingTurnEnded=true (turn fully over)', {
-                      size: base64Audio.length,
-                      // Full state snapshot for diagnosis
-                      turnCompleted: turnStateRef.current.turnCompleted,
-                      audioEndedAfterTurn: turnStateRef.current.audioEndedAfterTurn,
-                      hadInput: hadInputRef.current,
-                      inputSilenceElapsed: inputSilenceElapsedRef.current,
-                      isPlaying: isPlayingAudioRef.current,
-                      // If this message ALSO contains outputTxt, it means the turn-reset is
-                      // happening AFTER the drop — the first audio chunk of the new turn is lost.
-                      hasOutputTxtInSameMsg: !!message.serverContent?.outputTranscription?.text,
-                      hasInputTxtInSameMsg: !!message.serverContent?.inputTranscription?.text,
-                    });
-                    continue;
+                  const pcmData = decode(base64Audio);
+                  const chunkRms = calculateRmsFromPcmBytes(pcmData);
+
+                  // Filter idle comfort-noise frames (~5 RMS when echoTargetLanguage=false) and
+                  // coordinate speaker ownership across the two parallel streams in Two-Way mode.
+                  if (isDualSession && (role === 'toTarget' || role === 'toSource')) {
+                    const decision = dualRouterRef.current.shouldPlayAudioChunk(role, chunkRms, nowMs);
+                    if (!decision.play) continue;
+                    if (decision.preempted) {
+                      pcmPlayerNodeRef.current.port.postMessage({ type: 'clear' });
+                    }
+                  } else {
+                    const isSpeech = chunkRms >= AUDIO_CONFIG.TRANSLATE_SILENCE_RMS_THRESHOLD;
+                    if (isSpeech) {
+                      lastPrimarySpeechAtRef.current = nowMs;
+                    } else if (nowMs - lastPrimarySpeechAtRef.current > AUDIO_CONFIG.TRANSLATE_AUDIO_HANGOVER_MS) {
+                      continue;
+                    }
                   }
 
-                  // Measure latency on first audio response after user stopped speaking
+                  // Measure latency on first real speech audio response after user stopped speaking
                   if (!awaitingFirstResponseRef.current && lastAudioSendTimeRef.current > 0) {
                     const latency = Date.now() - lastAudioSendTimeRef.current;
-                    if (latency >= 50 && latency <= 5000) {
+                    awaitingFirstResponseRef.current = true;
+                    if (latency >= 0 && latency <= AUDIO_CONFIG.MAX_DISPLAY_LATENCY_MS) {
                       send({ type: 'UPDATE_LATENCY', latency });
-                      logger.audio.debug('Response latency (from end of speech)', { latency });
-                      awaitingFirstResponseRef.current = true;
+                      logger.audio.debug('Response latency (from end of speech)', { role, latency });
                     } else {
-                      logger.audio.debug('Latency out of range, will retry', { latency });
+                      logger.audio.debug('Latency out of range, will retry', { role, latency });
                     }
                   }
 
                   // IMMEDIATELY set playing flag BEFORE sending to player
                   // This prevents race condition where mic can hear AI output before flag is set
-                  const wasPlaying = isPlayingAudioRef.current;
                   isPlayingAudioRef.current = true;
-
-                  // On the first audio chunk of a new turn, immediately send audioStreamEnd.
-                  // This closes the ~20ms race window in which the recorder worklet could
-                  // still forward a mic frame to the server before shouldPauseAudio takes
-                  // effect — a single stray frame is enough to trigger the server's VAD and
-                  // produce an INTERRUPTED event that cuts off the first AI response.
-                  if (!wasPlaying && wasStreamingAudioRef.current && activeSessionRef.current) {
-                    try {
-                      activeSessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
-                      wasStreamingAudioRef.current = false;
-                      logger.audio.debug('Sent immediate audioStreamEnd on AI audio start (zero-delay echo prevention)');
-                    } catch (e) {
-                      logger.audio.warn('Failed to send immediate audioStreamEnd', e);
-                    }
-                  }
-
-                  const pcmData = decode(base64Audio);
-
-                  // Silence detection: check if this chunk contains any non-zero byte.
-                  // When the model generates temperature=0 "hallucinated silence" it sends
-                  // only null PCM samples (e.g. data: "AAA="). We track this per turn so
-                  // the health check can reconnect if silence persists beyond 3 s real-time.
-                  if (!turnHadRealAudioRef.current) {
-                    for (let bi = 0; bi < pcmData.byteLength; bi++) {
-                      if (pcmData[bi] !== 0) { turnHadRealAudioRef.current = true; break; }
-                    }
-                  }
+                  turnHadRealAudioRef.current = true;
 
                   const buffer = pcmData.buffer.slice(pcmData.byteOffset, pcmData.byteOffset + pcmData.byteLength);
                   pcmPlayerNodeRef.current.port.postMessage(
                     { type: 'pcm', buffer, length: pcmData.byteLength },
                     [buffer]
                   );
-                  // Track the time of the last received chunk so the SPEAKING watchdog
-                  // can distinguish "actively streaming long audio" from "AI hung silently".
                   lastPcmChunkTimeRef.current = Date.now();
-                  logger.audio.debug('Audio chunk received', { size: pcmData.byteLength });
+                  logger.audio.debug('Audio chunk received', { role, size: pcmData.byteLength, rms: Math.round(chunkRms) });
                 }
-
-                const inputTranscription = message.serverContent?.inputTranscription;
-                const outputTranscription = message.serverContent?.outputTranscription;
-                const inputTxt = inputTranscription?.text;
-                const outputTxt = outputTranscription?.text;
 
                 if (inputTxt || outputTxt) {
                     logger.transport.info('Transcription received', { 
+                      role,
                       inputText: inputTxt?.substring(0, 80),
                       outputText: outputTxt?.substring(0, 80),
-                      inputMeta: inputTranscription ? JSON.stringify(inputTranscription).substring(0, 200) : null,
-                      outputMeta: outputTranscription ? JSON.stringify(outputTranscription).substring(0, 200) : null
+                      inputLang: inputTranscription?.languageCode ?? null,
+                      outputLang: outputTranscription?.languageCode ?? null,
                     });
-                    
-                    // Simplified turn reset logic - FOUR conditions must be met:
-                    // 1. turnComplete received (turnCompletedRef = true)
-                    // 2. Audio playback ended with 400ms delay (audioEndedAfterTurnRef = true) - prevents echo
-                    // 3. Valid user input received after audio ended (hadInputRef = true) - user spoke
-                    // 4. 1000ms silence after LAST inputText (inputSilenceElapsedRef = true) - user finished speaking
-                    //
-                    // The 1000ms silence protects against late audio packets (up to ~800ms network delay)
-                    // being played while user is still speaking.
-                    // Note: outputReceivedRef was removed - it provided no additional protection.
-                    if (turnStateRef.current.turnCompleted) {
-                      if (outputTxt) {
-                        // If output text appears AND audio has ended AND user has spoken,
-                        // this is a NEW turn starting. Reset flags to accept new audio.
-                        if (turnStateRef.current.audioEndedAfterTurn && hadInputRef.current) {
-                          // ⚠ DIAGNOSE NOTE: If this message also contained audio chunks (audioParts.length > 0),
-                          // those chunks were already processed (and dropped if speakingTurnEnded=true)
-                          // BEFORE we arrive here. The reset comes too late for audio in the same message.
-                          logger.audio.info('New turn detected via outputTxt — resetting turn state', {
-                            audioWasInSameMsg: audioParts.length > 0,
-                            // If audioWasInSameMsg=true AND speakingTurnEnded was true at audio arrival,
-                            // those first audio chunks are permanently lost.
-                          });
-                          // CRITICAL: Must reset speakingTurnEndedRef here too!
-                          // Otherwise audio will be dropped even though a new turn started.
-                          turnStateRef.current.speakingTurnEnded = false;
-                          turnStateRef.current.audioEndedAfterTurn = false;
-                          // Also reset turn flags since new turn is starting
-                          turnStateRef.current.turnCompleted = false;
-                          hadInputRef.current = false;
-                          inputSilenceElapsedRef.current = false;
-                          if (turnResetTimerRef.current) {
-                            clearTimeout(turnResetTimerRef.current);
-                            turnResetTimerRef.current = null;
-                          }
-                        } else {
-                          // Conditions NOT yet met — new-turn reset blocked
-                          logger.audio.debug('outputTxt arrived but new-turn reset BLOCKED — conditions not met', {
-                            audioEndedAfterTurn: turnStateRef.current.audioEndedAfterTurn,
-                            hadInput: hadInputRef.current,
-                            // If both are false: player hasn't ended yet OR user hasn't spoken
-                            // Audio for this new turn will be dropped until conditions are met
-                            speakingTurnEnded: turnStateRef.current.speakingTurnEnded,
-                          });
-                        }
-                      }
-                      
-                      if (inputTxt) {
-                        // CRITICAL: Ignore input transcriptions during playback
-                        // These are likely echo/feedback from the AI's own speech
-                        // Note: 400ms post-stream delay in player worklet handles echo prevention
-                        if (isPlayingAudioRef.current) {
-                          logger.audio.debug('Ignoring input during playback (likely echo)', { 
-                            text: inputTxt.substring(0, 40)
-                          });
-                        } else {
-                          // Accept all input when not actively playing audio
-                          // The player's 400ms post-stream delay is sufficient echo protection
-                          // Audio has ended AND we're not playing - this is real user input
-                          hadInputRef.current = true;
-                          // Reset silence flag and restart timer on each inputText
-                          inputSilenceElapsedRef.current = false;
-                          if (turnResetTimerRef.current) {
-                            clearTimeout(turnResetTimerRef.current);
-                          }
-                          turnResetTimerRef.current = setTimeout(() => {
-                            inputSilenceElapsedRef.current = true;
-                            logger.audio.debug('Turn condition: input silence elapsed (1000ms since last input)');
-                            // Check if all FOUR conditions are now met
-                            if (turnStateRef.current.turnCompleted && turnStateRef.current.audioEndedAfterTurn && 
-                                hadInputRef.current && inputSilenceElapsedRef.current) {
-                              turnStateRef.current.turnCompleted = false;
-                              turnStateRef.current.audioEndedAfterTurn = false;
-                              turnStateRef.current.speakingTurnEnded = false;
-                              hadInputRef.current = false;
-                              inputSilenceElapsedRef.current = false;
-                              logger.audio.debug('Turn reset - ALL conditions met (timer)');
-                            }
-                            turnResetTimerRef.current = null;
-                          }, INPUT_SILENCE_DELAY_MS);
-                        }
-                      }
-                      
-                      // Check if all FOUR conditions are now met
-                      if (turnStateRef.current.audioEndedAfterTurn && hadInputRef.current && inputSilenceElapsedRef.current) {
-                        turnStateRef.current.turnCompleted = false;
-                        turnStateRef.current.audioEndedAfterTurn = false;
-                        turnStateRef.current.speakingTurnEnded = false;
-                        hadInputRef.current = false;
-                        inputSilenceElapsedRef.current = false;
-                        if (turnResetTimerRef.current) {
-                          clearTimeout(turnResetTimerRef.current);
-                          turnResetTimerRef.current = null;
-                        }
-                        logger.audio.debug('Turn reset - ALL conditions met');
-                      }
-                    }
                     
                     if (shouldClearOnNextRef.current) {
                         send({ type: 'CLEAR_TEXT' });
@@ -1841,160 +1554,84 @@ export const useLiveSession = () => {
                     }
                 }
 
-                const sameScript = sameScriptCacheRef.current;
-                
-                if (sameScript) {
-                    if (inputTxt && outputTxt) {
-                        send({ type: 'SET_TEXT', topText: outputTxt, bottomText: outputTxt, textType: 'output' });
-                        mirrorLastTypeRef.current = 'output';
-                    } else if (inputTxt) {
-                        if (mirrorLastTypeRef.current === 'output') {
-                            send({ type: 'SET_TEXT', topText: inputTxt, bottomText: inputTxt, textType: 'input' });
+                if (isDualSession) {
+                    // In Two-Way dual-session mode, each session has a known target pane for
+                    // outputTranscription, giving exact split-pane display even for same-script pairs.
+                    // Deduplicate inputTranscription by consuming it only from the primary (toTarget) session.
+                    if (inputTxt && role === 'toTarget') {
+                        const langTag = inputTranscription?.languageCode;
+                        let routeToTop: boolean;
+                        if (matchesLanguageCode(langTag, targetLangRef.current)) {
+                            routeToTop = true;
+                        } else if (matchesLanguageCode(langTag, sourceLangRef.current)) {
+                            routeToTop = false;
                         } else {
-                            send({ type: 'UPDATE_TEXT', topText: inputTxt, bottomText: inputTxt, textType: 'input' });
+                            const detected = detectLanguageByScript(inputTxt, sourceLangRef.current, targetLangRef.current);
+                            routeToTop = detected === 'lang2';
                         }
-                        mirrorLastTypeRef.current = 'input';
-                    } else if (outputTxt) {
-                        if (mirrorLastTypeRef.current === 'input') {
-                            send({ type: 'SET_TEXT', topText: outputTxt, bottomText: outputTxt, textType: 'output' });
-                        } else {
-                            send({ type: 'UPDATE_TEXT', topText: outputTxt, bottomText: outputTxt, textType: 'output' });
-                        }
-                        mirrorLastTypeRef.current = 'output';
-                    }
-                } else {
-                    if (inputTxt) {
-                        const detected = detectLanguageByScript(inputTxt, sourceLangRef.current, targetLangRef.current);
-                        const targetPane = detected === 'lang2' ? 'TOP' : 'BOTTOM';
-                        logger.transport.info('INPUT ROUTING', { 
-                          text: inputTxt.substring(0, 50), 
-                          detected, 
-                          routedTo: targetPane,
-                          sourceLang: sourceLangRef.current.code,
-                          targetLang: targetLangRef.current.code
-                        });
-                        
-                        if (detected === 'lang1') {
-                            send({ type: 'UPDATE_TEXT', bottomText: inputTxt });
-                        } else if (detected === 'lang2') {
-                            send({ type: 'UPDATE_TEXT', topText: inputTxt });
-                        } else {
-                            send({ type: 'UPDATE_TEXT', bottomText: inputTxt });
-                        }
+                        send(routeToTop
+                          ? { type: 'UPDATE_TEXT', topText: inputTxt, textType: 'input' }
+                          : { type: 'UPDATE_TEXT', bottomText: inputTxt, textType: 'input' }
+                        );
                     }
                     if (outputTxt) {
-                        const detected = detectLanguageByScript(outputTxt, sourceLangRef.current, targetLangRef.current);
-                        const targetPane = (detected === 'lang2' || detected === 'unknown') ? 'TOP' : 'BOTTOM';
-                        logger.transport.info('OUTPUT ROUTING', { 
-                          text: outputTxt.substring(0, 50), 
-                          detected, 
-                          routedTo: targetPane,
-                          sourceLang: sourceLangRef.current.code,
-                          targetLang: targetLangRef.current.code
-                        });
-                        
-                        if (detected === 'lang2') {
-                            send({ type: 'UPDATE_TEXT', topText: outputTxt });
-                        } else if (detected === 'lang1') {
-                            send({ type: 'UPDATE_TEXT', bottomText: outputTxt });
-                        } else {
-                            send({ type: 'UPDATE_TEXT', topText: outputTxt });
+                        if (role === 'toTarget') {
+                            send({ type: 'UPDATE_TEXT', topText: outputTxt, textType: 'output' });
+                        } else if (role === 'toSource') {
+                            send({ type: 'UPDATE_TEXT', bottomText: outputTxt, textType: 'output' });
                         }
+                    }
+                } else {
+                    // One-Way Live Translate: spoken input always appears on bottom, target output on top.
+                    if (inputTxt) {
+                        send({ type: 'UPDATE_TEXT', bottomText: inputTxt, textType: 'input' });
+                    }
+                    if (outputTxt) {
+                        send({ type: 'UPDATE_TEXT', topText: outputTxt, textType: 'output' });
                     }
                 }
 
                 if (message.serverContent?.turnComplete) {
-                    logger.transport.info('TURN COMPLETE - clearing text on next message');
+                    logger.transport.info('LIVE TRANSLATE TURN COMPLETE', { role });
                     shouldClearOnNextRef.current = true;
-                    mirrorLastTypeRef.current = null;
-                    turnStateRef.current.turnCompleted = true; // Mark turn as completed - drop any late audio
-                    
-                    // CRITICAL: If no audio is currently playing (text-only turn or muted output),
-                    // immediately mark audio as ended to allow new input
-                    // Otherwise, wait for MODEL_AUDIO_ENDED from PCM player (mit 400ms Nachlauf)
-                    if (!isPlayingAudioRef.current) {
-                      turnStateRef.current.audioEndedAfterTurn = true;
-                      turnStateRef.current.speakingTurnEnded = true; // No audio playing — end turn immediately
-                      // ⚠ DIAGNOSE: speakingTurnEnded is now TRUE and will DROP all audio from next turn
-                      // until the new-turn detection in the transcription block resets it.
-                      // New-turn reset requires: audioEndedAfterTurn=true + hadInput=true + outputTxt arrives.
-                      logger.audio.debug('TURN_COMPLETE: no audio was playing — speakingTurnEnded=true immediately', {
-                        // This is normal for a turn where the model sent no audio (e.g. pure text).
-                        // It is a bug if the model DID send audio but isPlayingAudioRef was already false.
-                        isPlaying: isPlayingAudioRef.current,
-                        hadInput: hadInputRef.current,
-                      });
-                    } else {
-                      turnStateRef.current.audioEndedAfterTurn = false; // Will be set true when audio actually ends
-                      // speakingTurnEndedRef stays false — set to true once the player fires 'ended'
-                      logger.audio.info('TURN_COMPLETE: audio still playing — waiting for player ended event', {
-                        isPlaying: isPlayingAudioRef.current,
-                      });
-                    }
-                    
-                    hadInputRef.current = false; // Reset for next turn
-                    inputSilenceElapsedRef.current = false;
-                    if (turnResetTimerRef.current) {
-                      clearTimeout(turnResetTimerRef.current);
-                      turnResetTimerRef.current = null;
-                    }
-                    // Reset for next latency measurement cycle
                     awaitingFirstResponseRef.current = false;
                     lastAudioSendTimeRef.current = 0;
-                    // Signal player that stream is complete - allows graceful end
-                    if (pcmPlayerNodeRef.current) {
+                    if (pcmPlayerNodeRef.current && (!isDualSession || dualRouterRef.current.getOwner() === role)) {
                       pcmPlayerNodeRef.current.port.postMessage({ type: 'endOfStream' });
                     }
                     send({ type: 'TURN_COMPLETE' });
                 }
 
                 if (message.serverContent?.interrupted) {
-                    logger.transport.info('INTERRUPTED by user - clearing audio buffer');
+                    logger.transport.info('INTERRUPTED by user - clearing audio buffer', { role });
                     if (pcmPlayerNodeRef.current) {
                       pcmPlayerNodeRef.current.port.postMessage({ type: 'clear' });
                     }
-                    // FULL RESET of all turn-related flags on interrupt
-                    // This ensures clean state for next turn
                     isPlayingAudioRef.current = false;
-                    turnStateRef.current.turnCompleted = false;
-                    turnStateRef.current.audioEndedAfterTurn = true; // Ready for new input
-                    turnStateRef.current.speakingTurnEnded = false; // Ready for new audio
-                    hadInputRef.current = false;
-                    inputSilenceElapsedRef.current = false;
-                    if (turnResetTimerRef.current) {
-                      clearTimeout(turnResetTimerRef.current);
-                      turnResetTimerRef.current = null;
-                    }
+                    dualRouterRef.current.reset();
+                    lastPrimarySpeechAtRef.current = 0;
                     send({ type: 'INTERRUPTED' });
                     shouldClearOnNextRef.current = true;
-                    mirrorLastTypeRef.current = null;
-                    // Reset for next latency measurement cycle
                     awaitingFirstResponseRef.current = false;
                     lastAudioSendTimeRef.current = 0;
-                    // Signal tone is handled by the PCM player's 'ended' (reason='clear') callback
-                    // triggered by the 'clear' message sent above. Playing it here too would cause
-                    // a double-beep and double mic-mute cycle. Only fall back to playing directly
-                    // when no player worklet is active.
-                    if (!pcmPlayerNodeRef.current) {
+                    if (!pcmPlayerNodeRef.current && !isFullDuplexOneWay) {
                       playSignalToneWithMicMute();
                     }
                 }
               } catch (err: unknown) {
-                // Last-resort guard: any unhandled exception in the message handler is caught
-                // here so it doesn't silently corrupt state or propagate to the SDK.
                 logger.session.error('Unhandled error in onmessage handler', err);
                 send({ type: 'NETWORK_ERROR', error: 'Internal error. Please restart.' });
                 void cleanupSession(true, false);
               }
             },
             onerror: (err: ErrorEvent) => {
-              logger.transport.error('WebSocket error', err);
-              // Don't immediately error - wait for onclose to handle reconnect
+              logger.transport.error('WebSocket error', { role, err });
               pendingOperationRef.current = false;
             },
             onclose: (event: CloseEvent) => {
               const wasStarting = isStartingRef.current;
               logger.transport.info('WebSocket closed', { 
+                role,
                 state: context.state, 
                 code: event?.code,
                 reconnectAttempt: reconnectAttemptRef.current,
@@ -2005,38 +1642,28 @@ export const useLiveSession = () => {
               pendingOperationRef.current = false;
               isStartingRef.current = false;
               
-              // Clear validation timeout if pending
               if (sessionValidationTimeoutRef.current) {
                 clearTimeout(sessionValidationTimeoutRef.current);
                 sessionValidationTimeoutRef.current = null;
               }
               
-              // If we were in the process of starting and never validated, this is a startup failure
               if (wasStarting && !sessionValidatedRef.current) {
-                logger.session.error('Connection closed before validation - likely invalid model or API key');
+                logger.session.error('Connection closed before validation - likely invalid model or API key', { role });
                 send({ type: 'START_FAILED', error: 'Connection failed. Please check model name and API key.' });
+                void cleanupSession(true, false);
                 return;
               }
               
-              // Don't reconnect if user intentionally disconnected.
-              // Use sessionStateRef (not stale context.state closure) so this reflects
-              // the real current state even when called from the auto-start path.
               if (sessionStateRef.current === SessionState.IDLE || sessionStateRef.current === SessionState.DISCONNECTING) {
                 return;
               }
 
-              // If turnSignalMissing or the SPEAKING watchdog already scheduled a retry and
-              // triggered this close, skip reconnect — they already incremented the counter
-              // and set the timer.  pendingOperationRef is already false at this point (the
-              // session was validated before turnSignalMissing can fire), so returning here
-              // is safe and prevents double-counting the reconnect attempt.
               if (selfInitiatedCloseRef.current) {
                 selfInitiatedCloseRef.current = false;
-                logger.session.debug('onclose: self-initiated close — reconnect already scheduled, skipping duplicate');
+                logger.session.debug('onclose: self-initiated close — reconnect already scheduled, skipping duplicate', { role });
                 return;
               }
               
-              // Check if we should auto-reconnect
               const canReconnect = shouldAutoReconnectRef.current && 
                                    navigator.onLine && 
                                    reconnectAttemptRef.current < MAX_RECONNECT_ATTEMPTS;
@@ -2045,18 +1672,13 @@ export const useLiveSession = () => {
                 const delay = RECONNECT_DELAY_BASE * Math.pow(2, reconnectAttemptRef.current);
                 reconnectAttemptRef.current++;
                 
-                // Show reconnect status but keep state in ERROR for canStart check
                 lastErrorTypeRef.current = 'network';
                 send({ type: 'NETWORK_ERROR', error: `Connection lost. Reconnecting in ${delay/1000}s... (${reconnectAttemptRef.current}/${MAX_RECONNECT_ATTEMPTS})` });
                 
-                // Schedule retry BEFORE cleanup to ensure timer is set
-                // (cleanup with preserveRetryTimer=true won't clear it)
                 scheduleRetry(delay, 'websocket-reconnect');
-                
-                // Cleanup current session but preserve AudioContexts and retry timer
+                selfInitiatedCloseRef.current = true;
                 cleanupSession(false, true);
               } else {
-                // Max attempts reached or offline - full cleanup with microphone release
                 lastErrorTypeRef.current = 'network';
                 const errorMsg = !navigator.onLine 
                   ? 'Internet connection lost.'
@@ -2072,23 +1694,59 @@ export const useLiveSession = () => {
                 pendingOperationRef.current = false;
               }
             }
-        }
       });
 
-      // Race the entire parallel setup (mic + worklets + WebSocket) against 20 s.
-      // Without a ceiling, ai.live.connect() can hang for ~30 s on mobile when the
-      // Gemini endpoint is unreachable, leaving pendingOperationRef stuck at true.
+      const primaryRole: SessionRole = isDualSession ? 'toTarget' : 'primary';
+      const primaryPrompt = buildLiveTranslateInstruction(
+        sourceLangRef.current,
+        targetLangRef.current,
+        customPromptRef.current.trim() || undefined,
+      );
+
+      const primaryLiveConfig = buildLiveConfig(configRef.current, primaryPrompt, sdkEnums, {
+        targetLanguageCode: getTranslateLanguageCode(targetLangRef.current),
+        echoTargetLanguage: isDualSession ? false : configRef.current.echoTargetLanguage,
+      });
+
+      const connectPrimaryPromise = ai.live.connect({
+        model: configRef.current.modelName,
+        config: primaryLiveConfig,
+        callbacks: createSessionCallbacks(primaryRole),
+      });
+
+      const connectSecondaryPromise: Promise<Session | null> = isDualSession
+        ? ai.live.connect({
+            model: configRef.current.modelName,
+            config: buildLiveConfig(
+              configRef.current,
+              buildLiveTranslateInstruction(
+                targetLangRef.current,
+                sourceLangRef.current,
+                customPromptRef.current.trim() || undefined,
+              ),
+              sdkEnums,
+              {
+                targetLanguageCode: getTranslateLanguageCode(sourceLangRef.current),
+                echoTargetLanguage: false,
+              },
+            ),
+            callbacks: createSessionCallbacks('toSource'),
+          })
+        : Promise.resolve(null);
+
+      // Race the entire parallel setup (mic + worklets + WebSocket(s)) against 20 s.
       const parallelSetupTimeout = new Promise<never>((_, reject) =>
         setTimeout(() => reject(Object.assign(
           new Error('Connection timed out — please check your internet connection.'),
           { name: 'NetworkError' }
         )), 20_000)
       );
-      const [stream, , session] = await Promise.race([
+      const [stream, , session, secondarySession] = await Promise.race([
         Promise.all([
           getStreamPromise,
           loadWorkletsPromise,
-          connectSessionPromise
+          connectPrimaryPromise,
+          connectSecondaryPromise,
         ]),
         parallelSetupTimeout
       ]);
@@ -2097,13 +1755,15 @@ export const useLiveSession = () => {
       // Abort check after async parallel setup - critical point before wiring mic/session
       if (checkAbort()) {
         logger.session.warn('Session start aborted after parallel setup - cleaning up');
-        // Clean up what we just acquired
         if (stream) {
           stream.getTracks().forEach(track => track.stop());
           streamRef.current = null;
         }
         if (session) {
           try { session.close(); } catch(e) { logger.transport.debug('Failed to close aborted session', e); }
+        }
+        if (secondarySession) {
+          try { secondarySession.close(); } catch(e) { logger.transport.debug('Failed to close aborted secondary session', e); }
         }
         pendingOperationRef.current = false;
         isStartingRef.current = false;
@@ -2112,7 +1772,10 @@ export const useLiveSession = () => {
       }
       
       const pcmPlayer = new AudioWorkletNode(outputCtx, 'pcm-player-processor', {
-        processorOptions: { sampleRate: OUTPUT_SAMPLE_RATE, loggingEnabled: configRef.current.showDebugInfo }
+        processorOptions: {
+          sampleRate: OUTPUT_SAMPLE_RATE,
+          loggingEnabled: configRef.current.showDebugInfo,
+        }
       });
       pcmPlayer.port.onmessage = (e) => {
         try {
@@ -2128,10 +1791,9 @@ export const useLiveSession = () => {
         
         if (e.data.type === 'started') {
           isPlayingAudioRef.current = true;
-          // New turn begins — reset silence-detection state
+          // New speech burst begins — reset silence-detection state
           turnSpeakingStartRef.current = Date.now();
           turnHadRealAudioRef.current = false;
-          turnStateRef.current.speakingTurnEnded = false;
           // Defensive iOS fix: the output AudioContext can be auto-suspended by iOS
           // between session setup and first playback (e.g. on fresh PWA launch when
           // the audio session hasn't fully committed to PlayAndRecord mode yet).
@@ -2197,66 +1859,23 @@ export const useLiveSession = () => {
             speakingWatchdogRef.current = null;
           }
           
-          // Only clear playing flag for definitive endings (complete, clear, natural)
-          // Do NOT clear for 'underrun' - audio may still be pending/buffered
           if (reason === 'complete' || reason === 'clear' || reason === 'natural') {
             isPlayingAudioRef.current = false;
-            // Post-AI-speech mic suppression: prevent mic from streaming to the server
-            // for 300 ms after AI audio ends. This stops the mic from capturing speaker
-            // output and sending it back to the model (echo → infinite feedback loop).
-            // The worklet's 180 ms post-stream delay already helps, but we add another
-            // 300 ms buffer on the streaming side for robustness.
-            if (reason === 'complete' || reason === 'natural') {
-              postSpeechSuppressUntilRef.current = Date.now() + 300;
-              logger.audio.debug('Post-AI-speech mic suppression armed (300ms)');
+            dualRouterRef.current.onPlaybackEnded();
+            // In Two-Way half-duplex mode, briefly suppress mic after playback ends
+            // so speaker echo cannot feed back into the opposite stream.
+            // Skip in One-Way full-duplex mode so the user can speak continuously.
+            if (!isFullDuplexOneWay && (reason === 'complete' || reason === 'natural')) {
+              postSpeechSuppressUntilRef.current = Date.now() + AUDIO_CONFIG.ECHO_SUPPRESSION_MS;
+              logger.audio.debug('Post-AI-speech mic suppression armed', { ms: AUDIO_CONFIG.ECHO_SUPPRESSION_MS });
             }
             
-            // Mark that audio ended after turn - needed for turn reset logic (LISTENING)
-            if (turnStateRef.current.turnCompleted) {
-              turnStateRef.current.audioEndedAfterTurn = true;
-              // SPEAKING-Ende: Turn ist komplett abgeschlossen - späte Audio-Chunks droppen
-              turnStateRef.current.speakingTurnEnded = true;
-              logger.audio.debug('SPEAKING turn ended: turnComplete + player ended (mit 400ms Nachlauf)');
-            }
+            // Prepare clean text slate for the next utterance in continuous-stream mode.
+            shouldClearOnNextRef.current = true;
             
             send({ type: 'MODEL_AUDIO_ENDED' });
             // Always clear connection degraded state when playback ends
-            // This handles cases where turn completes while still in grace period
             send({ type: 'CONNECTION_QUALITY_RECOVERED' });
-          }
-          
-          // Handle turnSignalMissing - 4s ohne endOfStream/turnComplete nach Buffer leer
-          // Das bedeutet die KI hat aufgehört zu sprechen aber kein Turn-Ende-Signal gesendet
-          if (reason === 'turnSignalMissing') {
-            logger.network.error('Turn Signal fehlt: 4s ohne turnComplete nach Audio-Ende', {
-              gracePeriodSeconds: 4,
-              gracePeriodEvents: stats?.gracePeriodEvents
-            });
-
-            // Reset audio playing flag immediately so the Visualizer exits the frozen
-            // "speaking" wave animation and canStart is no longer blocked.
-            isPlayingAudioRef.current = false;
-
-            // Connection reset und Reconnect
-            const attempt = reconnectAttemptRef.current;
-            if (attempt < MAX_RECONNECT_ATTEMPTS) {
-              reconnectAttemptRef.current++;
-              const delay = RECONNECT_DELAY_BASE * Math.pow(2, attempt);
-              // Transition to ERROR *before* scheduling the retry so that canStart=true
-              // when startSession fires. Without this the machine stays in SPEAKING where
-              // canStart=false and every retry call is silently blocked forever.
-              send({ type: 'NETWORK_ERROR', error: `Reconnecting… (${reconnectAttemptRef.current}/${MAX_RECONNECT_ATTEMPTS})` });
-              scheduleRetry(delay, 'turn-signal-missing');
-              // Tell onclose not to duplicate the reconnect (we are intentionally closing)
-              selfInitiatedCloseRef.current = true;
-              // Cleanup session but preserve AudioContexts for quick restart
-              cleanupSession(false, true);
-            } else {
-              logger.network.error('Max reconnect attempts reached after turn signal missing');
-              send({ type: 'NETWORK_ERROR', error: 'Connection lost. Please restart.' });
-              shouldAutoReconnectRef.current = false;
-            }
-            return; // Don't play signal tone - we're reconnecting
           }
           
           if (stats) {
@@ -2266,8 +1885,6 @@ export const useLiveSession = () => {
               totalChunks: stats.totalChunksReceived,
               totalSamplesReceived: stats.totalSamplesReceived,
               totalSamplesPlayed: stats.totalSamplesPlayed,
-              underruns: stats.underruns,
-              gracePeriodEvents: stats.gracePeriodEvents,
               maxBufferMs: stats.maxBufferMs,
               minBufferMs: stats.minBufferMs,
               peakAmplitude: stats.peakAmplitude,
@@ -2275,24 +1892,19 @@ export const useLiveSession = () => {
             });
           }
           
-          playSignalToneWithMicMute();
+          if (!isFullDuplexOneWay) {
+            playSignalToneWithMicMute();
+          }
         } else if (e.data.type === 'bufferStatus') {
           const stats = e.data.stats;
           logger.audio.debug('PCM Buffer status', {
             currentBufferMs: stats.currentBufferMs,
             chunksQueued: stats.chunksQueued,
-            underruns: stats.underruns,
             minBufferMs: stats.minBufferMs,
             maxBufferMs: stats.maxBufferMs
           });
         } else if (e.data.type === 'stats') {
           logger.audio.info('PCM Player stats', e.data.stats);
-        } else if (e.data.type === 'gracePeriodStarted') {
-          logger.network.info('Connection degraded: Audio buffer empty, waiting for more data (4s grace period)');
-          send({ type: 'CONNECTION_QUALITY_DEGRADED' });
-        } else if (e.data.type === 'gracePeriodRecovered') {
-          logger.network.info('Connection recovered: Audio data received during grace period');
-          send({ type: 'CONNECTION_QUALITY_RECOVERED' });
         }
         } catch (err: unknown) {
           logger.audio.error('Unhandled error in PCM player message handler', err);
@@ -2308,15 +1920,15 @@ export const useLiveSession = () => {
       pcmPlayerNodeRef.current = pcmPlayer;
       logger.audio.info('PCM player node READY — audio chunks will now be accepted', {
         outCtxState: outputCtx.state,
-        // Turn state at this point — should all be false after cleanupSession
-        turnCompleted: turnStateRef.current.turnCompleted,
-        speakingTurnEnded: turnStateRef.current.speakingTurnEnded,
-        audioEndedAfterTurn: turnStateRef.current.audioEndedAfterTurn,
       });
       
       activeSessionRef.current = session;
+      secondarySessionRef.current = secondarySession;
 
       const source = inputCtx.createMediaStreamSource(stream);
+      // Stored sizes are expressed at 48 kHz. Keep the same frame duration on
+      // 44.1/96 kHz hardware instead of changing packet cadence with the device.
+      const inputBufferSize = Math.max(1, Math.round(configRef.current.inputBufferSize * inputCtx.sampleRate / 48000));
       const workletNode = new AudioWorkletNode(inputCtx, 'recorder-processor', {
         processorOptions: { 
           inputSampleRate: inputCtx.sampleRate,
@@ -2324,7 +1936,7 @@ export const useLiveSession = () => {
           numTaps: 16,
           numPhases: 32,
           gain: 1.0, // Input gain fixed at 1.0, output gain is adjustable
-          inputBufferSize: configRef.current.inputBufferSize
+          inputBufferSize
         }
       });
       workletNodeRef.current = workletNode;
@@ -2381,7 +1993,7 @@ export const useLiveSession = () => {
               if (configRef.current.showDebugInfo && interval !== undefined) {
                 // Calculate expected interval based on configured buffer size and input sample rate
                 // inputBufferSize samples @ inputSampleRate -> interval in ms
-                const expectedInterval = (configRef.current.inputBufferSize / inputCtx.sampleRate) * 1000;
+                const expectedInterval = (inputBufferSize / inputCtx.sampleRate) * 1000;
                 if (interval > expectedInterval * 1.5 && lastRecorderIntervalRef.current > 0) {
                   // Request resampler reset in worklet
                   workletNode.port.postMessage({ type: 'reset' });
@@ -2393,27 +2005,16 @@ export const useLiveSession = () => {
                 lastRecorderIntervalRef.current = interval;
               }
               
-              // Pause audio during: manual mute, playback (if speaker not muted),
-              // or the 300ms post-AI-speech suppression window (echo prevention).
+              // Pause mic forwarding during manual mute, and in half-duplex modes also during
+              // speaker playback + short post-speech echo window (crucial in Two-Way dual-session
+              // mode so the opposite translate stream cannot hear speaker output and loop).
+              // One-Way Live Translate stays full-duplex with hardware AEC enabled.
               const postSpeechActive = Date.now() < postSpeechSuppressUntilRef.current;
-              const shouldPauseAudio = isInputMutedRef.current || 
-                                       (isPlayingAudioRef.current && !isOutputMutedRef.current) ||
-                                       postSpeechActive;
+              const shouldPauseAudio = isInputMutedRef.current ||
+                (!isFullDuplexOneWay && ((isPlayingAudioRef.current && !isOutputMutedRef.current) || postSpeechActive));
               
               if (shouldPauseAudio) {
-                  // If we were streaming and now paused, send audioStreamEnd immediately
-                  // This marks the end of user speech
-                  if (wasStreamingAudioRef.current) {
-                    if (activeSessionRef.current) {
-                      try {
-                        activeSessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
-                        logger.audio.debug('Sent audioStreamEnd signal - end of speech');
-                      } catch (e) {
-                        logger.audio.warn('Failed to send audioStreamEnd', e);
-                      }
-                    }
-                    wasStreamingAudioRef.current = false;
-                  }
+                  wasStreamingAudioRef.current = false;
                   workletNode.port.postMessage({ returnBuffer: buffer }, [buffer]);
                   return;
               }
@@ -2458,9 +2059,18 @@ export const useLiveSession = () => {
                       // This is when user starts speaking after a pause/response
                       const isNewSpeechSegment = !wasStreamingAudioRef.current;
                       
-                      // Send Int16 data directly (already at 16kHz)
-                      activeSessionRef.current.sendRealtimeInput({ audio: createBlobFromInt16(int16Data, length) });
+                      // Send Int16 data directly (already at 16kHz) to primary and optional secondary session
+                      const audioBlob = createBlobFromInt16(int16Data, length);
+                      activeSessionRef.current.sendRealtimeInput({ audio: audioBlob });
+                      if (secondarySessionRef.current) {
+                        secondarySessionRef.current.sendRealtimeInput({ audio: audioBlob });
+                      }
                       wasStreamingAudioRef.current = true; // Mark that we are actively streaming
+                      // The stream includes silence, so only speech-level frames
+                      // may advance the approximate end-of-speech clock.
+                      if (peak >= AUDIO_CONFIG.SPEECH_TIMING_PEAK) {
+                        lastAudioSendTimeRef.current = Date.now();
+                      }
                       
                       // Re-arm latency measurement at the START of each new speech segment
                       // This ensures we measure latency for every utterance, not just the first
@@ -2479,9 +2089,6 @@ export const useLiveSession = () => {
                   // Track last audio send time for latency measurement
                   // We continuously update this timestamp while user is speaking
                   // Latency is measured from when user STOPS speaking (last chunk) to first response
-                  if (!configRef.current.audioTestMode) {
-                    lastAudioSendTimeRef.current = now;
-                  }
                   
                   if (now - lastLatencyUpdateRef.current > 500) {
                     setProcessingTime(now - timestamp);
@@ -2587,7 +2194,7 @@ export const useLiveSession = () => {
       
       pendingOperationRef.current = false;
     }
-  }, [canStart, send, cleanupSession, releaseMedia, systemInstruction, context.latency, context.state, scheduleRetry]); 
+  }, [canStart, send, cleanupSession, releaseMedia, context.latency, context.state, scheduleRetry]); 
 
   // Keep ref updated for reconnect timeout callbacks
   useEffect(() => {
@@ -2612,16 +2219,8 @@ export const useLiveSession = () => {
     // LISTENING/SPEAKING value and falls into the NETWORK_ERROR branch on manual stop.
     sessionStateRef.current = SessionState.DISCONNECTING;
     send({ type: 'STOP_REQUESTED' });
-    
-    // Send audioStreamEnd before closing if we were streaming
-    if (wasStreamingAudioRef.current && activeSessionRef.current) {
-      try {
-        activeSessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
-        logger.audio.debug('Sent audioStreamEnd signal (stop)');
-      } catch (e) { logger.transport.debug('Failed to send audioStreamEnd on stop', e); }
-      wasStreamingAudioRef.current = false;
-    }
-    
+    wasStreamingAudioRef.current = false;
+
     await cleanupSession(true, false);
     
     logger.session.info('Session stopped');
@@ -2636,16 +2235,8 @@ export const useLiveSession = () => {
     // Sync sessionStateRef so onclose sees DISCONNECTING and short-circuits
     // rather than sending a spurious NETWORK_ERROR during hard reset.
     sessionStateRef.current = SessionState.DISCONNECTING;
+    wasStreamingAudioRef.current = false;
 
-    // Send audioStreamEnd before closing if we were streaming
-    if (wasStreamingAudioRef.current && activeSessionRef.current) {
-      try {
-        activeSessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
-        logger.audio.debug('Sent audioStreamEnd signal (reset)');
-      } catch (e) { logger.transport.debug('Failed to send audioStreamEnd on reset', e); }
-      wasStreamingAudioRef.current = false;
-    }
-    
     await cleanupSession(true, false);
     
     // Reset prewarmed audio state to ensure fresh AudioContexts on next start
@@ -2750,15 +2341,7 @@ export const useLiveSession = () => {
   // Dedicated pause/resume for background handling - simpler than reusing stopSession
   const pauseForBackground = useCallback(async () => {
     logger.session.info('Pausing session for background');
-    
-    // Send audioStreamEnd before pausing if we were streaming
-    if (wasStreamingAudioRef.current && activeSessionRef.current) {
-      try {
-        activeSessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
-        logger.audio.debug('Sent audioStreamEnd signal (background)');
-      } catch (e) { logger.transport.debug('Failed to send audioStreamEnd on background', e); }
-      wasStreamingAudioRef.current = false;
-    }
+    wasStreamingAudioRef.current = false;
     
     // Set flag to block any new startSession attempts and increment abort token
     isPausedForBackgroundRef.current = true;
@@ -2786,11 +2369,17 @@ export const useLiveSession = () => {
     reconnectAttemptRef.current = 0;
     shouldAutoReconnectRef.current = false;
     
-    // 2. Close WebSocket/Gemini session
+    // 2. Close WebSocket/Gemini sessions
     if (activeSessionRef.current) {
       try { activeSessionRef.current.close(); } catch(e) { logger.transport.debug('Failed to close session on background', e); }
       activeSessionRef.current = null;
     }
+    if (secondarySessionRef.current) {
+      try { secondarySessionRef.current.close(); } catch(e) { logger.transport.debug('Failed to close secondary session on background', e); }
+      secondarySessionRef.current = null;
+    }
+    dualRouterRef.current.reset();
+    lastPrimarySpeechAtRef.current = 0;
     
     // 3. Stop microphone to release for other apps
     if (streamRef.current) {
@@ -2860,8 +2449,6 @@ export const useLiveSession = () => {
     pendingOperationRef.current = false;
     isStartingRef.current = false;
     isPlayingAudioRef.current = false;
-    turnStateRef.current.audioEndedAfterTurn = false;
-    turnStateRef.current.speakingTurnEnded = false;
     sessionValidatedRef.current = false;
     send({ type: 'HARD_RESET' });
     
@@ -3076,6 +2663,27 @@ export const useLiveSession = () => {
     }
   }, [isConnected, toggleSession, requestTempMute, releaseTempMute]);
 
+  // Swap source and target languages (used by the 1-tap Swap button in One-Way mode).
+  // Reconnects automatically when a session is active so the new target takes effect immediately.
+  const swapLanguages = useCallback(async () => {
+    const prevSource = sourceLangRef.current;
+    const prevTarget = targetLangRef.current;
+    const wasActive = isConnectedRef.current;
+    sourceLangRef.current = prevTarget;
+    targetLangRef.current = prevSource;
+    setSourceLangCode(prevTarget.code);
+    setTargetLangCode(prevSource.code);
+    logger.session.info('Swapped translation direction', {
+      from: prevSource.code,
+      to: prevTarget.code,
+      reconnecting: wasActive,
+    });
+    if (wasActive) {
+      await hardReset();
+      await startSessionRef.current?.();
+    }
+  }, [hardReset]);
+
   const status: ConnectionStatus = (() => {
     switch (context.state) {
       case SessionState.IDLE: return ConnectionStatus.DISCONNECTED;
@@ -3120,23 +2728,21 @@ export const useLiveSession = () => {
     actualOutRate,
     inputBaseLatency,
     outputBaseLatency,
-    systemInstruction,
     customPrompt,
     setCustomPrompt,
-    defaultPrompt: DEFAULT_PROMPT_TEMPLATE,
     sourceLangCode,
     setSourceLangCode,
     targetLangCode,
     setTargetLangCode,
     sourceLang,
     targetLang,
+    swapLanguages,
     hardReset,
     sessionState: context.state,
     isSpeaking,
     inputClipping,
     inputPeakLevel,
     errorMessage: context.errorMessage,
-    sameScript: sameScriptCacheRef.current,
     lastTextType: context.lastTextType,
     isOnline,
     audioTestReady,

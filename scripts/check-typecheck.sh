@@ -1,10 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 echo "=== TypeScript Check ==="
-ERRORS=$(npx tsc --noEmit 2>&1 | grep -v 'node_modules' | grep -v 'drizzle.config' | grep 'error TS' || true)
-if [ -n "$ERRORS" ]; then
-  echo "FAIL: TypeScript errors found:"
-  echo "$ERRORS"
-  exit 1
-fi
+node node_modules/@typescript/native/bin/tsc --noEmit --pretty false
 echo "PASS: No TypeScript errors"

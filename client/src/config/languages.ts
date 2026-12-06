@@ -7,6 +7,8 @@ import { logger } from '../utils/logger';
 
 export interface Language {
   code: string;
+  /** BCP-47 code sent to gemini-4-live-translate when it requires a script/region subtag (e.g. zh-Hans, pt-BR). */
+  translateCode?: string;
   name: string;
   nativeName: string;
   script?: string;
@@ -18,12 +20,12 @@ export interface Language {
 // Sorted by number of total speakers worldwide (native + second language)
 export const SUPPORTED_LANGUAGES: Language[] = [
   { code: 'en', name: 'English', nativeName: 'English', placeholder: 'Start speaking...', startPlaceholder: 'Please start...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A]] },
-  { code: 'zh', name: 'Chinese', nativeName: '中文', placeholder: '请直接说话...', startPlaceholder: '请开始...', scriptRanges: [[0x4E00, 0x9FFF], [0x3400, 0x4DBF]] },
+  { code: 'zh', translateCode: 'zh-Hans', name: 'Chinese', nativeName: '中文', placeholder: '请直接说话...', startPlaceholder: '请开始...', scriptRanges: [[0x4E00, 0x9FFF], [0x3400, 0x4DBF]] },
   { code: 'hi', name: 'Hindi', nativeName: 'हिन्दी', placeholder: 'बोलना शुरू करें...', startPlaceholder: 'कृपया शुरू करें...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x0900, 0x097F]] },
   { code: 'es', name: 'Spanish', nativeName: 'Español', placeholder: 'Empieza a hablar...', startPlaceholder: 'Por favor inicia...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x00C0, 0x024F]] },
   { code: 'ar', name: 'Arabic', nativeName: 'العربية', placeholder: 'ابدأ بالتحدث...', startPlaceholder: 'يرجى البدء...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x0600, 0x06FF]] },
   { code: 'fr', name: 'French', nativeName: 'Français', placeholder: 'Commencez à parler...', startPlaceholder: 'Veuillez démarrer...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x00C0, 0x024F]] },
-  { code: 'pt', name: 'Portuguese', nativeName: 'Português', placeholder: 'Comece a falar...', startPlaceholder: 'Por favor inicie...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x00C0, 0x024F]] },
+  { code: 'pt', translateCode: 'pt-BR', name: 'Portuguese', nativeName: 'Português', placeholder: 'Comece a falar...', startPlaceholder: 'Por favor inicie...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x00C0, 0x024F]] },
   { code: 'ru', name: 'Russian', nativeName: 'Русский', placeholder: 'Начните говорить...', startPlaceholder: 'Пожалуйста начните...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x0400, 0x04FF]] },
   { code: 'id', name: 'Indonesian', nativeName: 'Bahasa Indonesia', placeholder: 'Mulai berbicara...', startPlaceholder: 'Silakan mulai...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A]] },
   { code: 'ja', name: 'Japanese', nativeName: '日本語', placeholder: '話し始めてください...', startPlaceholder: '開始してください...', scriptRanges: [[0x0041, 0x005A], [0x0061, 0x007A], [0x3040, 0x30FF], [0x4E00, 0x9FFF]] },
@@ -56,6 +58,23 @@ export function getDefaultSourceLang(): Language {
 
 export function getDefaultTargetLang(): Language {
   return SUPPORTED_LANGUAGES.find(l => l.code === DEFAULT_TARGET_LANG)!;
+}
+
+/** Returns the BCP-47 language code expected by gemini-4-live-translate's translationConfig. */
+export function getTranslateLanguageCode(lang: Language): string {
+  return lang.translateCode ?? lang.code;
+}
+
+/** Matches a BCP-47 tag (e.g. "de-DE", "zh-Hans", "pt-BR") against a supported Language. */
+export function matchesLanguageCode(bcp47: string | undefined, lang: Language): boolean {
+  if (!bcp47) return false;
+  const normalized = bcp47.trim().toLowerCase().replace(/_/g, '-');
+  if (!normalized) return false;
+  const langPrimary = lang.code.toLowerCase();
+  const translateTag = (lang.translateCode ?? lang.code).toLowerCase();
+  return normalized === langPrimary ||
+    normalized === translateTag ||
+    normalized.split('-')[0] === langPrimary;
 }
 
 /**
