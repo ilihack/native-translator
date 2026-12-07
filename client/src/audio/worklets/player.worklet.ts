@@ -20,6 +20,14 @@ class PCMPlayerProcessor extends AudioWorkletProcessor {
     this.streamEndSilenceSeconds = ${AUDIO_CONFIG.STREAM_END_SILENCE_MS / 1000};
     this.streamPauseStart = null;
 
+    // Optional jitter pre-buffer (ms) configurable in Settings; 0 = instant playback (default).
+    const prebufferMs = Math.max(0, Number(options.processorOptions?.prebufferMs ?? ${AUDIO_CONFIG.DEFAULT_PLAYER_PREBUFFER_MS}) || 0);
+    this.prebufferSamples = Math.round(this.sourceSampleRate * (prebufferMs / 1000));
+    this.prebufferMaxWaitSeconds = prebufferMs > 0
+      ? Math.max(prebufferMs + ${AUDIO_CONFIG.PLAYER_PREBUFFER_MAX_WAIT_OVERHEAD_MS}, 180) / 1000
+      : 0;
+    this.prebufferStartTime = null;
+
     this.chunks = [];
     this.readIndex = 0;       // deque read pointer — avoids O(n) shift() in hot path
     this.currentChunk = null;
@@ -80,14 +88,17 @@ class PCMPlayerProcessor extends AudioWorkletProcessor {
         }
 
         if (!this.isPlaying) {
-          this.isPlaying = true;
-          this.stats.playStartTime = currentTime;
-          this.stats.minBufferLevelWhilePlaying = bufferLevel;
-          this.endOfStreamReceived = false;
-          this.port.postMessage({ type: 'started', bufferMs: bufferLevel });
+          if (this.prebufferSamples === 0 || this.getTotalBufferedSamples() >= this.prebufferSamples || this.endOfStreamReceived) {
+            this.startPlayback(bufferLevel);
+          } else if (this.prebufferStartTime === null) {
+            this.prebufferStartTime = currentTime;
+          }
         }
       } else if (e.data.type === 'endOfStream') {
         this.endOfStreamReceived = true;
+        if (!this.isPlaying && this.getTotalBufferedSamples() > 0) {
+          this.startPlayback(this.getBufferLevelMs());
+        }
       } else if (e.data.type === 'clear') {
         const droppedSamples = this.getTotalBufferedSamples();
 
@@ -113,6 +124,7 @@ class PCMPlayerProcessor extends AudioWorkletProcessor {
         this.postStreamDelayStart = null;
         this.inPostStreamDelay = false;
         this.streamPauseStart = null;
+        this.prebufferStartTime = null;
         if (this.isPlaying) {
           this.isPlaying = false;
           this.port.postMessage({
@@ -133,6 +145,15 @@ class PCMPlayerProcessor extends AudioWorkletProcessor {
         this.reportError('onmessage', err);
       }
     };
+  }
+
+  startPlayback(bufferLevel) {
+    this.isPlaying = true;
+    this.prebufferStartTime = null;
+    this.stats.playStartTime = currentTime;
+    this.stats.minBufferLevelWhilePlaying = bufferLevel;
+    this.endOfStreamReceived = false;
+    this.port.postMessage({ type: 'started', bufferMs: bufferLevel });
   }
 
   reportError(context, err) {
@@ -198,6 +219,26 @@ class PCMPlayerProcessor extends AudioWorkletProcessor {
       const channel = output[0];
       const frameSize = channel.length;
       let samplesPlayedThisFrame = 0;
+
+      // When the user enables a playback pre-buffer (> 0ms), wait from idle until
+      // prebufferSamples accumulate or prebufferMaxWaitSeconds elapses so short replies never stall.
+      if (!this.isPlaying && this.prebufferSamples > 0) {
+        if (
+          this.prebufferStartTime !== null &&
+          this.getTotalBufferedSamples() > 0 &&
+          (this.getTotalBufferedSamples() >= this.prebufferSamples ||
+            this.endOfStreamReceived ||
+            currentTime - this.prebufferStartTime >= this.prebufferMaxWaitSeconds)
+        ) {
+          this.startPlayback(this.getBufferLevelMs());
+        } else {
+          channel.fill(0);
+          for (let ch = 1; ch < output.length; ch++) {
+            output[ch].set(channel);
+          }
+          return true;
+        }
+      }
 
       for (let i = 0; i < frameSize; i++) {
         if (!this.currentChunk) {

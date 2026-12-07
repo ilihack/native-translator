@@ -7,6 +7,24 @@ Versioning: [Semantic Versioning](https://semver.org/)
 
 ---
 
+## [2.0.1] — 2026-12-07
+
+### Added
+- **Playback Pre-Buffer** selector in Advanced Settings (`0ms` Off [Default/TOP], `60ms`, `100ms`, `140ms`) — instant playback at `0ms` by default, with optional jitter buffering for choppy Wi-Fi/mobile networks.
+- **Hardware Echo Cancellation (AEC)** toggle in Advanced Settings (Default: On) controlling browser/device AEC in both Two-Way and One-Way modes, with granted audio track settings logged for diagnostics.
+- **System Instruction On/Off toggle** in Advanced Settings (Default: Off — keeps saved/classic prompt text intact without sending it unless enabled).
+
+### Changed
+- Restored ultra-low-latency audio defaults: `20ms` (`960` samples @ 48 kHz, `TOP`) default input buffer with classic `16 / 20 / 24 / 40 ms` presets (automatically migrating temporary `4800` configs back to `960`), `latencyHint: 0`, and `0ms` default playback pre-buffer.
+- Curated preset voices to 6 flagship Gemini HD voices (`Puck`, `Charon`, `Orus`, `Aoede`, `Kore`, `Zephyr`) alongside **Instant Voice Replication** (`TOP` default).
+- Removed client-side One-Way RMS hangover gating (`lastPrimarySpeechAtRef`) and tightened Two-Way natural completion & echo tail timing (`450ms` silence window + `80ms` post-drain margin).
+
+### Fixed
+- **One-Way language swap `"API Key Problem"` flash:** added WebSocket generation guards (`sessionGenRef`), synchronous `IDLE` transition in `hardReset()`, auth vs. transient close-code classification, and a 12 s validation timeout.
+- **Two-Way audio dropouts & self-interruption:** guarded `serverContent.interrupted` by active `DualSessionRouter` owner, removed mid-conversation pause beeps on continuous-stream silence gaps, fixed `turnHadRealAudioRef` async race on playback start, and removed destructive debug jitter resampler resets.
+
+---
+
 ## [2.0.0] — 2026-12-06
 
 ### Added

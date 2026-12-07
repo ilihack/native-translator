@@ -10,21 +10,17 @@ export interface VoiceOption {
   recommended?: boolean;
 }
 
-// Curated Gemini HD preset voices available as optional overrides to Instant Voice Replication
+// Curated flagship Gemini HD voices available as optional overrides to Instant Voice Replication
 export const MALE_VOICES: VoiceOption[] = [
-  { id: 'Orus', label: 'Orus (Decisive)', gender: 'male', recommended: true },
+  { id: 'Puck', label: 'Puck (Upbeat)', gender: 'male', recommended: true },
   { id: 'Charon', label: 'Charon (Clear)', gender: 'male' },
-  { id: 'Achird', label: 'Achird (Friendly)', gender: 'male' },
-  { id: 'Iapetus', label: 'Iapetus (Articulate)', gender: 'male' },
-  { id: 'Algieba', label: 'Algieba (Smooth)', gender: 'male' },
+  { id: 'Orus', label: 'Orus (Decisive)', gender: 'male' },
 ];
 
 export const FEMALE_VOICES: VoiceOption[] = [
   { id: 'Aoede', label: 'Aoede (Natural)', gender: 'female', recommended: true },
   { id: 'Kore', label: 'Kore (Confident)', gender: 'female' },
-  { id: 'Erinome', label: 'Erinome (Precise)', gender: 'female' },
-  { id: 'Gacrux', label: 'Gacrux (Mature)', gender: 'female' },
-  { id: 'Sulafat', label: 'Sulafat (Warm)', gender: 'female' },
+  { id: 'Zephyr', label: 'Zephyr (Bright)', gender: 'female' },
 ];
 
 export const VOICE_OPTIONS: VoiceOption[] = [...MALE_VOICES, ...FEMALE_VOICES];

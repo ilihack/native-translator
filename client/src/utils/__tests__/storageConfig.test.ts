@@ -13,9 +13,10 @@ import { GEMINI_DEFAULTS } from '../../config';
 describe('AUDIO_CONFIG_KEYS', () => {
   it('contains every active Gemini 4 Live Translate AudioConfig field', () => {
     const expected = [
-      'noiseSuppression', 'autoGainControl', 'outputGain', 'softClipDrive',
+      'echoCancellation', 'noiseSuppression', 'autoGainControl', 'outputGain', 'softClipDrive',
       'voiceName', 'showDebugInfo', 'userApiKey', 'modelName',
-      'audioTestMode', 'inputBufferSize', 'translationMode', 'echoTargetLanguage',
+      'audioTestMode', 'inputBufferSize', 'playerPrebufferMs', 'translationMode', 'echoTargetLanguage',
+      'systemInstructionEnabled',
     ];
     expect(AUDIO_CONFIG_KEYS).toEqual(expected);
   });
@@ -86,20 +87,35 @@ describe('sanitizeStorageConfig', () => {
     expect(sanitizeStorageConfig(['outputGain', 2.5] as any)).toEqual({});
   });
 
-  it('normalizes invalid translationMode and echoTargetLanguage types', () => {
-    expect(sanitizeStorageConfig({ translationMode: 'invalid', echoTargetLanguage: 1 })).toEqual({
+  it('normalizes invalid echoCancellation, playerPrebufferMs, translationMode, echoTargetLanguage, and systemInstructionEnabled types', () => {
+    expect(sanitizeStorageConfig({
+      echoCancellation: 0,
+      playerPrebufferMs: 999,
+      translationMode: 'invalid',
+      echoTargetLanguage: 1,
+      systemInstructionEnabled: 'yes',
+    })).toEqual({
+      echoCancellation: false,
+      playerPrebufferMs: 300,
       translationMode: 'two-way',
       echoTargetLanguage: true,
+      systemInstructionEnabled: true,
     });
   });
 
+  it('migrates temporary 4800 (100ms) inputBufferSize back to 960 (20ms)', () => {
+    expect(sanitizeStorageConfig({ inputBufferSize: 4800 })).toEqual({ inputBufferSize: 960 });
+    expect(sanitizeStorageConfig({ inputBufferSize: 1920 })).toEqual({ inputBufferSize: 1920 });
+  });
+
   it('preserves falsy valid values (false, 0, empty string)', () => {
-    const result = sanitizeStorageConfig({ noiseSuppression: false, outputGain: 0, userApiKey: '' });
-    expect(result).toEqual({ noiseSuppression: false, outputGain: 0, userApiKey: '' });
+    const result = sanitizeStorageConfig({ echoCancellation: false, noiseSuppression: false, outputGain: 0, playerPrebufferMs: 0, userApiKey: '' });
+    expect(result).toEqual({ echoCancellation: false, noiseSuppression: false, outputGain: 0, playerPrebufferMs: 0, userApiKey: '' });
   });
 
   it('handles a full realistic Gemini 4 config object correctly', () => {
     const full = {
+      echoCancellation: true,
       noiseSuppression: false,
       autoGainControl: false,
       outputGain: 2.5,
@@ -109,15 +125,17 @@ describe('sanitizeStorageConfig', () => {
       userApiKey: 'AQ.TestKey123',
       modelName: 'gemini-3.8-live',
       audioTestMode: false,
-      inputBufferSize: 4800,
+      inputBufferSize: 960,
+      playerPrebufferMs: 0,
       translationMode: 'two-way',
       echoTargetLanguage: false,
+      systemInstructionEnabled: false,
       // obsolete / rogue extras
       funnyMode: 'off',
       randomHackerField: 'ignored',
     };
     const result = sanitizeStorageConfig(full as Record<string, unknown>);
-    expect(Object.keys(result).length).toBe(12);
+    expect(Object.keys(result).length).toBe(15);
     expect(result.modelName).toBe(GEMINI_DEFAULTS.MODEL);
     expect('funnyMode' in result).toBe(false);
     expect('randomHackerField' in result).toBe(false);

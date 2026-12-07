@@ -30,11 +30,11 @@ describe('DualSessionRouter', () => {
     const router = new DualSessionRouter();
     expect(router.shouldPlayAudioChunk('toTarget', 6500, 1000)).toEqual({ play: true, preempted: false });
     expect(router.getOwner()).toBe('toTarget');
-    // Within 250ms hangover, quiet tail passes for owner but not opposite stream
-    expect(router.shouldPlayAudioChunk('toTarget', 20, 1150)).toEqual({ play: true, preempted: false });
-    expect(router.shouldPlayAudioChunk('toSource', 20, 1150)).toEqual({ play: false, preempted: false });
+    // Within 350ms hangover, quiet tail passes for owner but not opposite stream
+    expect(router.shouldPlayAudioChunk('toTarget', 20, 1250)).toEqual({ play: true, preempted: false });
+    expect(router.shouldPlayAudioChunk('toSource', 20, 1250)).toEqual({ play: false, preempted: false });
     // After hangover expires, quiet comfort noise is dropped again
-    expect(router.shouldPlayAudioChunk('toTarget', 20, 1400)).toEqual({ play: false, preempted: false });
+    expect(router.shouldPlayAudioChunk('toTarget', 20, 1450)).toEqual({ play: false, preempted: false });
   });
 
   it('blocks a stray spike on the wrong-language stream once inputTranscription.languageCode is known', () => {
@@ -75,10 +75,10 @@ describe('DualSessionRouter', () => {
     const router = new DualSessionRouter();
     router.noteOutputText('toTarget', 'Guten Tag', 1000);
     expect(router.shouldPlayAudioChunk('toTarget', 7000, 1000)).toEqual({ play: true, preempted: false });
-    // While toTarget is still actively speaking (< 350ms idle), toSource cannot interrupt
-    expect(router.shouldPlayAudioChunk('toSource', 6000, 1200)).toEqual({ play: false, preempted: false });
-    // After 400ms without speech from toTarget, toSource takes over with preemption
-    expect(router.shouldPlayAudioChunk('toSource', 6000, 1400)).toEqual({ play: true, preempted: true });
+    // While toTarget is still actively speaking (< 450ms idle), toSource cannot interrupt
+    expect(router.shouldPlayAudioChunk('toSource', 6000, 1300)).toEqual({ play: false, preempted: false });
+    // After 500ms without speech from toTarget, toSource takes over with preemption
+    expect(router.shouldPlayAudioChunk('toSource', 6000, 1500)).toEqual({ play: true, preempted: true });
     expect(router.getOwner()).toBe('toSource');
   });
 

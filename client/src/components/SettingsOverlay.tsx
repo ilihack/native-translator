@@ -8,7 +8,7 @@
 
 import { useEffect, useState, useRef } from 'react';
 import { AudioConfig, STORAGE_KEY } from '../hooks/useLiveSession';
-import { MALE_VOICES, FEMALE_VOICES, SUPPORTED_LANGUAGES, GEMINI_DEFAULTS, AUDIO_CONFIG, VOICE_REPLICATE_ID } from '../constants';
+import { MALE_VOICES, FEMALE_VOICES, SUPPORTED_LANGUAGES, GEMINI_DEFAULTS, AUDIO_CONFIG, VOICE_REPLICATE_ID, LEGACY_LIVE_AGENT_PROMPT_TEMPLATE } from '../constants';
 import { logger } from '../utils/logger';
 import { useToast } from '@/hooks/use-toast';
 import { HelpCircle, X, ShieldCheck, Sparkles, ArrowLeftRight, ArrowRight } from 'lucide-react';
@@ -363,19 +363,22 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
 
         <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
           <label className="text-zinc-400 block mb-3">
-            Translation Mode
+            Translation Mode <span className="text-zinc-600 text-xs">(Default: Two-Way)</span>
           </label>
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               data-testid="button-mode-two-way"
               onClick={() => setConfig(prev => ({ ...prev, translationMode: 'two-way' }))}
-              className={`p-3 rounded-lg border text-left transition-all flex flex-col gap-1 ${
+              className={`p-3 rounded-lg border text-left transition-all relative flex flex-col gap-1 ${
                 config.translationMode === 'two-way'
                   ? 'bg-green-600/20 border-green-500 text-white'
                   : 'bg-zinc-800/60 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
               }`}
             >
+              <span className="absolute -top-1.5 -right-1.5 bg-green-600 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-sm">
+                DEFAULT
+              </span>
               <span className="flex items-center gap-1.5 text-xs font-bold">
                 <ArrowLeftRight className="w-3.5 h-3.5" />
                 Two-Way (A ↔ B)
@@ -674,17 +677,18 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
               <div className="flex justify-between mb-2">
                 <div className="flex flex-col">
                   <label className="text-zinc-400">
-                    Input Buffer Size <span className="text-zinc-600 text-xs">(Default: {AUDIO_CONFIG.TRANSLATE_INPUT_BUFFER_SIZE} = 100ms)</span>
+                    Input Buffer Size <span className="text-zinc-600 text-xs">(Default: {AUDIO_CONFIG.TRANSLATE_INPUT_BUFFER_SIZE} = {AUDIO_CONFIG.TRANSLATE_INPUT_CHUNK_MS}ms)</span>
                   </label>
-                  <span className="text-zinc-500 text-xs">Samples per audio chunk at 48kHz. Google recommends 100ms for Gemini 4 Live Translate</span>
+                  <span className="text-zinc-500 text-xs">Samples per audio chunk at 48kHz. Lower = less latency, higher = more stable</span>
                 </div>
                 <span className="text-white font-bold font-mono">{config.inputBufferSize} <span className="text-zinc-500 text-xs">({(config.inputBufferSize / 48).toFixed(1)}ms)</span></span>
               </div>
               <div className="flex gap-1.5 mt-2">
                 {[
-                  { value: 960, label: '960', sublabel: '20ms', top: false },
+                  { value: 768, label: '768', sublabel: '16ms', top: false },
+                  { value: 960, label: '960', sublabel: '20ms', top: true },
+                  { value: 1152, label: '1152', sublabel: '24ms', top: false },
                   { value: 1920, label: '1920', sublabel: '40ms', top: false },
-                  { value: 4800, label: '4800', sublabel: '100ms', top: true },
                 ].map((opt) => (
                   <button
                     key={opt.value}
@@ -692,6 +696,46 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                     onClick={() => setConfig(prev => ({ ...prev, inputBufferSize: opt.value }))}
                     className={`flex-1 py-2 px-1 rounded text-xs font-bold transition-all flex flex-col items-center relative ${
                       config.inputBufferSize === opt.value
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'
+                    }`}
+                  >
+                    {opt.top && (
+                      <span className="absolute -top-1 -right-1 bg-blue-500 text-white text-[8px] px-1 rounded-sm">TOP</span>
+                    )}
+                    <span>{opt.label}</span>
+                    <span className="text-[10px] opacity-70">{opt.sublabel}</span>
+                  </button>
+                ))}
+              </div>
+              <p className="text-zinc-600 text-[10px] mt-2">
+                On mobile networks, values other than 20ms and 40ms may introduce additional latency.
+              </p>
+            </div>
+
+            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
+              <div className="flex justify-between mb-2">
+                <div className="flex flex-col">
+                  <label className="text-zinc-400">
+                    Playback Pre-Buffer <span className="text-zinc-600 text-xs">(Default: {AUDIO_CONFIG.DEFAULT_PLAYER_PREBUFFER_MS}ms = Off)</span>
+                  </label>
+                  <span className="text-zinc-500 text-xs">Initial audio buffer before playback starts. 0ms = lowest latency; higher smooths choppy Wi-Fi/mobile audio</span>
+                </div>
+                <span className="text-white font-bold font-mono">{config.playerPrebufferMs}ms</span>
+              </div>
+              <div className="flex gap-1.5 mt-2">
+                {[
+                  { value: 0, label: '0ms', sublabel: 'Off', top: true },
+                  { value: 60, label: '60ms', sublabel: 'Low', top: false },
+                  { value: 100, label: '100ms', sublabel: 'Med', top: false },
+                  { value: 140, label: '140ms', sublabel: 'High', top: false },
+                ].map((opt) => (
+                  <button
+                    key={opt.value}
+                    data-testid={`button-prebuffer-${opt.value}`}
+                    onClick={() => setConfig(prev => ({ ...prev, playerPrebufferMs: opt.value }))}
+                    className={`flex-1 py-2 px-1 rounded text-xs font-bold transition-all flex flex-col items-center relative ${
+                      config.playerPrebufferMs === opt.value
                         ? 'bg-blue-600 text-white'
                         : 'bg-zinc-700 text-zinc-300 hover:bg-zinc-600'
                     }`}
@@ -770,10 +814,60 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
             </div>
 
             <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2">
-              <div className="flex justify-between mb-2">
-                <label className="text-zinc-400">System Instruction / Glossary (Optional)</label>
+              <div className="flex items-center justify-between gap-3 mb-2">
+                <div className="flex flex-col text-left">
+                  <div className="flex items-center gap-2">
+                    <label className="text-zinc-300 font-semibold">System Instruction</label>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded border font-sans ${
+                        config.systemInstructionEnabled
+                          ? 'bg-green-900/40 text-green-300 border-green-700/60'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                      }`}
+                    >
+                      {config.systemInstructionEnabled ? 'On — sent to API' : 'Off — not sent'}
+                    </span>
+                  </div>
+                  <span className="text-zinc-500 text-[11px] font-sans">
+                    Optional glossary/prompt override (Default: Off — Gemini 4 translates natively)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-system-instruction"
+                  aria-pressed={config.systemInstructionEnabled}
+                  onClick={() =>
+                    setConfig(prev => ({
+                      ...prev,
+                      systemInstructionEnabled: !prev.systemInstructionEnabled,
+                    }))
+                  }
+                  className={`w-12 h-7 rounded-full transition-colors relative flex-shrink-0 ${
+                    config.systemInstructionEnabled ? 'bg-green-500' : 'bg-zinc-600'
+                  }`}
+                >
+                  <div
+                    className={`absolute top-0.5 w-6 h-6 bg-white rounded-full transition-transform ${
+                      config.systemInstructionEnabled ? 'left-5' : 'left-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="flex justify-end gap-3 mb-1.5">
+                {customPrompt !== LEGACY_LIVE_AGENT_PROMPT_TEMPLATE && (
+                  <button
+                    type="button"
+                    data-testid="button-restore-legacy-prompt"
+                    onClick={() => setCustomPrompt(LEGACY_LIVE_AGENT_PROMPT_TEMPLATE)}
+                    className="text-xs text-blue-400 hover:text-blue-300"
+                  >
+                    Restore Classic Text
+                  </button>
+                )}
                 {customPrompt && (
                   <button
+                    type="button"
+                    data-testid="button-clear-prompt"
                     onClick={() => setCustomPrompt('')}
                     className="text-xs text-zinc-500 hover:text-white"
                   >
@@ -786,14 +880,37 @@ const SettingsOverlay: React.FC<SettingsOverlayProps> = ({
                 value={customPrompt}
                 onChange={(e) => setCustomPrompt(e.target.value)}
                 maxLength={800}
-                className="w-full h-28 bg-black text-xs text-zinc-300 p-3 rounded border border-zinc-700 focus:border-green-500 focus:outline-none font-mono leading-relaxed"
+                className={`w-full h-28 bg-black text-xs text-zinc-300 p-3 rounded border border-zinc-700 focus:border-green-500 focus:outline-none font-mono leading-relaxed transition-opacity ${
+                  config.systemInstructionEnabled ? 'opacity-100' : 'opacity-55'
+                }`}
                 placeholder="Optional glossary or terminology rules (e.g. Translate 'train station' as 'Hauptbahnhof'. Keep product names untranslated.)"
               />
               <p className="text-zinc-500 text-[10px] mt-2 font-sans">
-                Works for glossary &amp; terminology on Gemini 4 Live Translate (style/persona prompts are ignored). Placeholders:{' '}
+                Your text stays saved when turned Off. Works for glossary &amp; terminology on Gemini 4 Live Translate (style/persona prompts are ignored). Placeholders:{' '}
                 <code className="text-zinc-400 font-mono">{'{source}'}</code>,{' '}
                 <code className="text-zinc-400 font-mono">{'{target}'}</code>
               </p>
+            </div>
+
+            <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2 flex items-center justify-between">
+              <div className="flex flex-col text-left">
+                <span className="text-white text-lg">Hardware Echo Cancellation</span>
+                <span className="text-zinc-500 text-xs">Browser/device AEC to suppress speaker echo (Default: On)</span>
+              </div>
+              <button
+                data-testid="toggle-echo-cancellation"
+                aria-pressed={config.echoCancellation}
+                onClick={() => setConfig(prev => ({ ...prev, echoCancellation: !prev.echoCancellation }))}
+                className={`w-14 h-8 rounded-full transition-colors relative flex-shrink-0 ${
+                  config.echoCancellation ? 'bg-green-500' : 'bg-zinc-600'
+                }`}
+              >
+                <div
+                  className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-transform ${
+                    config.echoCancellation ? 'left-7' : 'left-1'
+                  }`}
+                />
+              </button>
             </div>
 
             <div className="bg-zinc-900 p-4 rounded-lg border border-zinc-800 col-span-2 flex items-center justify-between">

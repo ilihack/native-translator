@@ -94,4 +94,24 @@ describe('PCM packet boundaries', () => {
     render(4);
     expect(events.filter(event => event.type === 'started').length).toBe(2);
   });
+  it('holds playback when optional prebufferMs > 0 and flushes short utterances automatically', () => {
+    const { pcm, render, events, context } = createPlayer(24000, { prebufferMs: 100 });
+    // Queue 40 ms (< 100 ms pre-buffer): stays silent and waits
+    pcm(new Array(960).fill(1000));
+    const silentOut = render(128);
+    expect(events.some(event => event.type === 'started')).toBe(false);
+    expect(silentOut.every(v => v === 0)).toBe(true);
+    // Advance past max wait (180 ms): short utterance flushes automatically
+    context.currentTime = 0.2;
+    const flushedOut = render(128);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'started' }));
+    expect(flushedOut[0]).toBeCloseTo(1000, 0);
+  });
+  it('starts playback immediately when buffered PCM reaches configured prebufferMs', () => {
+    const { pcm, render, events } = createPlayer(24000, { prebufferMs: 60 });
+    const samples60ms = Math.ceil(24000 * 0.06);
+    pcm(new Array(samples60ms).fill(2000));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'started' }));
+    expect(render(64)[0]).toBeCloseTo(2000, 0);
+  });
 });

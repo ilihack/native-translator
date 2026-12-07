@@ -34,6 +34,7 @@ export {
   replaceLanguagePlaceholders,
   sanitizeCustomPrompt,
   MAX_PROMPT_LENGTH,
+  LEGACY_LIVE_AGENT_PROMPT_TEMPLATE,
 } from './utils/promptBuilder';
 
 export { RECORDER_WORKLET_CODE as WORKLET_CODE, PCM_PLAYER_WORKLET_CODE } from './audio';

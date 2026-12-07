@@ -43,6 +43,7 @@ const mockFetch = vi.fn().mockResolvedValue({
 global.fetch = mockFetch as unknown as typeof fetch;
 
 const DEFAULT_CONFIG: AudioConfig = {
+  echoCancellation: true,
   noiseSuppression: false,
   autoGainControl: false,
   outputGain: 2.5,
@@ -52,9 +53,11 @@ const DEFAULT_CONFIG: AudioConfig = {
   userApiKey: '',
   modelName: 'gemini-4-live-translate',
   audioTestMode: false,
-  inputBufferSize: 4800,
+  inputBufferSize: 960,
+  playerPrebufferMs: 0,
   translationMode: 'two-way',
   echoTargetLanguage: false,
+  systemInstructionEnabled: false,
 };
 
 function buildProps(overrides: Partial<typeof DEFAULT_CONFIG> = {}) {
@@ -198,11 +201,19 @@ describe('Gemini 4 Live Translate controls', () => {
     expect(funnySelect.value).toBe('off');
   });
 
-  it('keeps System Instruction / Glossary textarea active in Advanced Settings', async () => {
-    render(<SettingsOverlay {...buildProps()} />);
+  it('renders System Instruction with an On/Off toggle (Off by default) while keeping the text editable', async () => {
+    const setConfig = vi.fn();
+    render(<SettingsOverlay {...buildProps()} setConfig={setConfig} />);
     await userEvent.click(screen.getByTestId('toggle-advanced-settings'));
+    const toggle = screen.getByTestId('toggle-system-instruction');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
     const textarea = screen.getByTestId('textarea-system-prompt') as HTMLTextAreaElement;
     expect(textarea.disabled).toBe(false);
+    await userEvent.click(toggle);
+    expect(setConfig).toHaveBeenCalled();
+    const updater = setConfig.mock.calls[setConfig.mock.calls.length - 1][0];
+    const next = updater(DEFAULT_CONFIG);
+    expect(next.systemInstructionEnabled).toBe(true);
   });
 
   it('resets custom model IDs back to gemini-4-live-translate via Reset to Default', async () => {
@@ -214,6 +225,28 @@ describe('Gemini 4 Live Translate controls', () => {
     const updater = setConfig.mock.calls[setConfig.mock.calls.length - 1][0];
     const next = updater({ ...DEFAULT_CONFIG, modelName: 'gemini-4-live-translate-exp', inputBufferSize: 1920 });
     expect(next.modelName).toBe('gemini-4-live-translate');
-    expect(next.inputBufferSize).toBe(4800);
+    expect(next.inputBufferSize).toBe(960);
+  });
+
+  it('exposes Playback Pre-Buffer options and Hardware Echo Cancellation toggle in Advanced Settings', async () => {
+    const setConfig = vi.fn();
+    render(<SettingsOverlay {...buildProps()} setConfig={setConfig} />);
+    await userEvent.click(screen.getByTestId('toggle-advanced-settings'));
+    expect(screen.getByTestId('button-buffer-size-768')).toBeInTheDocument();
+    expect(screen.getByTestId('button-buffer-size-960')).toBeInTheDocument();
+    expect(screen.getByTestId('button-buffer-size-1152')).toBeInTheDocument();
+    expect(screen.getByTestId('button-buffer-size-1920')).toBeInTheDocument();
+    expect(screen.getByTestId('button-prebuffer-0')).toBeInTheDocument();
+    expect(screen.getByTestId('button-prebuffer-100')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('button-prebuffer-100'));
+    const prebufferUpdater = setConfig.mock.calls[setConfig.mock.calls.length - 1][0];
+    expect(prebufferUpdater(DEFAULT_CONFIG).playerPrebufferMs).toBe(100);
+
+    const aecToggle = screen.getByTestId('toggle-echo-cancellation');
+    expect(aecToggle.getAttribute('aria-pressed')).toBe('true');
+    await userEvent.click(aecToggle);
+    const aecUpdater = setConfig.mock.calls[setConfig.mock.calls.length - 1][0];
+    expect(aecUpdater(DEFAULT_CONFIG).echoCancellation).toBe(false);
   });
 });

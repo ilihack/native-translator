@@ -251,7 +251,7 @@ const App: React.FC = () => {
       setShowSettings(false);
       logger.ui.info('Settings closed', { didChange });
       if (didChange) {
-          // Full hard reset ensures the new config (model, voice, VAD, temperature …)
+          // Full hard reset ensures the new config (model, voice, mode, prompt …)
           // takes effect cleanly: tears down WebSocket + audio contexts + state machine
           // so the user starts from a clean IDLE state without any stale session state.
           logger.session.info('Hard-resetting session due to settings change');
